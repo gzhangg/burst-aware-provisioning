@@ -1,37 +1,99 @@
 # Burst-Aware Provisioning for Progressive Protection
 
-**Gianna Zhang · 2026**
+**Under tail-latency constraints**
 
-This repository contains the simulation, analytical helpers, validation checks,
-reference outputs, and manuscript for:
+[Research page](https://gzhangg.github.io/burst-aware.html) ·
+[Paper](paper/Burst_Aware_Provisioning_Tail_Latency.pdf)
 
-> **Burst-Aware Provisioning for Progressive Protection Under Tail-Latency Constraints**
+Burst-Aware Provisioning studies progressive-protection systems in which most
+operations complete on a low-latency fast path while difficult cases escalate
+to slower full-strength processing.
 
-## Research question
+The central research question is:
 
-Progressive protection keeps most operations on a low-latency fast path and
-sends difficult cases to slower full-strength processing. This project asks:
+> **How much full-strength processing capability is needed when difficult cases
+> arrive in bursts rather than independently, even if their average frequency
+> is unchanged?**
 
-**How much full-strength processing capability is needed when difficult cases
-occur in bursts rather than independently, even if their average frequency is
-the same?**
+The project combines queueing theory, Markov modeling, Monte Carlo simulation,
+and sensitivity analysis to separate **average escalation frequency** from
+**temporal concentration**.
 
-The model separates **average escalation frequency** from **temporal
-concentration** so burstiness can be studied without simultaneously increasing
-the average fallback load.
+---
+
+## Motivation
+
+Progressive protection reduces common-case overhead by reserving expensive
+fallback processing for difficult operations. But once fallback work is rare
+and conditional, provisioning from its average frequency alone can be
+misleading.
+
+Two systems can generate the same amount of full-strength work on average while
+producing very different queue buildup and tail latency if one system receives
+mostly isolated escalations and the other receives persistent bursts.
+
+This project studies that gap between average load and temporal concentration.
+
+---
 
 ## Main findings
 
 - At fixed average escalation probability, stronger and more persistent bursts
   require substantially more full-strength capability.
+
 - Across tested tail-violation targets from `1e-4` to `1e-2`, the
   severe-persistent / iid provisioning ratio ranges from about **1.9× to 2.8×**.
-- The exact fast-path/full-strength co-design conclusion is **model-dependent**:
-  when degraded requests remain responsive to fast-path effort, the severe-case
-  flattening in the original extreme model largely disappears.
+
+- The exact fast-path/full-strength co-design conclusion is **model-dependent**.
+  When degraded requests remain responsive to fast-path effort, the
+  severe-case flattening in the original extreme model largely disappears.
+
 - Under high persistence, the finite provisioning point moves toward the
-  degraded-state local-stability boundary; the run-length scaling shown here is
-  treated as an exploratory heuristic, not a theorem.
+  degraded-state local-stability boundary. The run-length scaling shown in the
+  study is treated as an exploratory heuristic rather than a theorem.
+
+The robust conclusion is therefore about **provisioning**: temporal
+concentration matters even when average escalation frequency does not change.
+The preferred balance between fast-path effort and full-strength processing
+depends more strongly on the underlying protection mechanism.
+
+---
+
+## Analytical model
+
+The model uses a nominal state and a degraded state. Burst severity controls the
+contrast between their escalation probabilities, while burst persistence
+controls how long the environment tends to remain in one state.
+
+For request `i`, fast-path completion is
+
+```text
+B_i = max(A_i, B_{i-1}) + tau
+```
+
+and an escalated request requires deterministic full-strength service
+
+```text
+S_E = 1 / mu_E.
+```
+
+The full-strength workload evolves as
+
+```text
+Q_{i+1} = max(0, Q_i + Y_i - (B_{i+1} - B_i)).
+```
+
+Under regular arrivals, the model identifies three useful provisioning
+boundaries:
+
+- a **mean-stability floor**,
+- a **degraded-state local-stability boundary**, and
+- a **no-backlog boundary**.
+
+The same model also yields an analytical backlog tail-decay rate that connects
+greater burst persistence with heavier backlog tails.
+
+---
 
 ## Repository structure
 
@@ -58,6 +120,8 @@ the average fallback load.
 └── figures/
 ```
 
+---
+
 ## Reproducing the study
 
 Python 3.11+ is recommended.
@@ -80,14 +144,14 @@ Run the manuscript-budget simulation suite:
 python scripts/run_all.py --mode full --output full_output
 ```
 
-The full run includes longer traces and multiple independent replications and
-can take substantially longer than the smoke test.
+The full run uses longer traces and multiple independent replications and can
+take substantially longer than the smoke test.
 
-## Exact archived outputs
+### Exact archived outputs
 
 `data/reference/` contains the CSV outputs used for the current manuscript's
-headline simulations. These can be used to redraw the current result figures
-without rerunning the Monte Carlo experiments.
+headline simulations. These files can be used to redraw the current result
+figures without rerunning the Monte Carlo experiments.
 
 From the repository root:
 
@@ -95,57 +159,51 @@ From the repository root:
 python scripts/plot_reference.py
 ```
 
-## Model summary
-
-For request `i`, fast-path completion is
-
-```text
-B_i = max(A_i, B_{i-1}) + tau
-```
-
-and an escalated request requires deterministic full-strength service
-
-```text
-S_E = 1 / mu_E.
-```
-
-The full-strength workload evolves as
-
-```text
-Q_{i+1} = max(0, Q_i + Y_i - (B_{i+1} - B_i)).
-```
-
-The original mean-preserving burst model uses a nominal state and a degraded
-state. Burst severity changes the contrast between their escalation
-probabilities, while persistence controls how long the environment tends to
-remain in one state.
+---
 
 ## Validation
 
-The code includes validation checks for:
+The code includes checks for:
 
-- mean-preserving escalation probability,
-- iid limits,
-- stationary state fractions,
-- transition probabilities,
-- degraded-run length,
-- service-demand covariance,
-- regular-arrival fast-path timing,
-- fixed-seed reproducibility,
-- the no-backlog boundary,
-- and the normalized iid tail-decay check.
+- mean-preserving escalation probability
+- iid limits
+- stationary state fractions
+- transition probabilities
+- degraded-run length
+- service-demand covariance
+- regular-arrival fast-path timing
+- fixed-seed reproducibility
+- the no-backlog boundary
+- the normalized iid tail-decay result
+
+---
 
 ## Scope
 
 This is a mechanism-agnostic systems model. The full-strength path may represent
 stronger decoding, rereading, retransmission, or another expensive fallback
-action. The current model uses a single full-strength server and synthetic
-fast-path tradeoff curves; hardware-specific work should replace those curves
-with measured data.
+action.
+
+The current model uses a single full-strength server and synthetic fast-path
+tradeoff curves. A hardware-specific study should replace those curves with
+measured or otherwise validated data and can extend the model to parallel
+resources and variable full-strength service times.
+
+---
 
 ## Paper
 
 The current manuscript is available in [`paper/`](paper/).
+
+---
+
+## Acknowledgment
+
+This research was conducted under the guidance of
+[Professor Kanad Basu](https://faculty.rpi.edu/kanad-basu)
+at Rensselaer Polytechnic Institute (RPI).
+
+---
 
 ## License
 
