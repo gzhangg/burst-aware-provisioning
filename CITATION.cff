@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this repository, please cite the associated manuscript."
+title: "Burst-Aware Provisioning for Progressive Protection Under Tail-Latency Constraints"
+type: software
+authors:
+  - family-names: Zhang
+    given-names: Gianna
+year: 2026
+repository-code: "https://github.com/gzhangg/burst-aware-provisioning"
+url: "https://gzhangg.github.io/burst-aware.html"
+license: MIT
