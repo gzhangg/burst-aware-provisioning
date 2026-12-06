@@ -48,7 +48,8 @@ def figure1_schematic(path: Path):
     ax.text(8, 8.55, "Progressive Protection and the Burstiness Problem",
             ha="center", va="center", fontsize=22, fontweight="bold")
 
-    box(0.5, 5.85, 2.8, 1.1, "Incoming data operations", 13)
+    box(0.5, 5.85, 2.8, 1.1, "", 13)
+    ax.text(1.9,6.65,"Incoming data operations",fontsize=13,ha="center",va="center")
     for j in range(6):
         ax.add_patch(Rectangle((0.85+j*0.34,6.1),0.25,0.25,fill=False,linewidth=1))
     ax.text(2.95,6.22,"⋯",fontsize=16,va="center")
@@ -56,13 +57,13 @@ def figure1_schematic(path: Path):
 
     box(4.0,5.7,3.0,1.4,"Fast-path protection",15,"low latency")
     arrow(7.0,6.6,8.05,7.2)
-    ax.text(7.55,7.3,"Most complete here",fontsize=13,ha="center")
+    ax.text(8.35,7.65,"Most complete here",fontsize=13,ha="center")
     for j in range(4):
         ax.add_patch(Rectangle((8.15+j*0.35,7.05),0.25,0.25,fill=False,linewidth=1))
     ax.text(9.55,7.18,"⋯",fontsize=16,va="center")
 
     arrow(7.0,6.05,8.05,5.25)
-    ax.text(7.65,5.65,"Difficult cases\nescalate",fontsize=12,ha="center")
+    ax.text(8.15,6.12,"Difficult cases\nescalate",fontsize=12,ha="center")
     for j in range(4):
         ax.add_patch(Rectangle((8.1+j*0.32,5.05),0.24,0.24,
                                facecolor="0.7",edgecolor="black"))
@@ -72,7 +73,7 @@ def figure1_schematic(path: Path):
 
     box(10.2,4.65,4.0,1.25,"Full-strength path",14,
         "stronger decoding / reread /\nretransmission / fallback processing")
-    arrow(14.2,5.25,15.15,5.25)
+    arrow(14.2,5.25,14.85,5.25)
     ax.text(15.45,5.25,"End-to-end\nlatency",fontsize=12,ha="center",va="center")
 
     ax.plot([0.4,15.6],[4.15,4.15],linewidth=1,linestyle="--")
@@ -96,7 +97,7 @@ def figure1_schematic(path: Path):
             ))
 
     sequence(0.9,2.1,[0,0,1,0,0,0,1,0,0,0,1,0])
-    sequence(8.4,2.1,[0,0,0,1,1,1,1,0,0,0,0,0])
+    sequence(8.4,2.1,[0,0,0,1,1,1,0,0,0,0,0,0])
     ax.text(0.9,2.55,"Incoming operations",fontsize=11)
     ax.text(8.4,2.55,"Incoming operations",fontsize=11)
     arrow(5.0,2.22,5.55,2.22)
@@ -104,10 +105,10 @@ def figure1_schematic(path: Path):
 
     for j in range(4):
         ax.add_patch(Rectangle((5.65+j*0.32,2.05),0.24,0.24,
-                               facecolor=("0.65" if j<2 else "white"),edgecolor="black"))
+                               facecolor=("0.65" if j<1 else "white"),edgecolor="black"))
     for j in range(5):
         ax.add_patch(Rectangle((13.35+j*0.31,2.05),0.23,0.24,
-                               facecolor=("0.65" if j<4 else "white"),edgecolor="black"))
+                               facecolor=("0.65" if j<3 else "white"),edgecolor="black"))
     ax.text(6.15,1.65,"smaller backlog",fontsize=12,ha="center")
     ax.text(14.0,1.65,"larger backlog",fontsize=12,ha="center")
     ax.text(4.1,0.95,"Same mean load, less temporal concentration",fontsize=12,ha="center")
@@ -162,12 +163,21 @@ def figure3_tail_slope(path: Path, mode: str = "full"):
         )
         q=backlog_samples_regular(tr.escalates,warmup,0.5,1.0)
 
-        xs=np.linspace(xmin,xmax,60)
+        # Here S_E=2 and delta=1, so Q lies on the integer lattice.
+        # Use each distinct integer threshold once rather than fitting across
+        # repeated survival values at noninteger thresholds.
+        xs=np.arange(xmin,xmax+1,dtype=float)
         surv=np.array([np.mean(q>=x) for x in xs])
         mask=surv>0
         xs=xs[mask]; surv=surv[mask]
         logp=np.log(surv)
 
+        # At a smoke-test budget there may be too few positive observations.
+        if len(xs) < 2:
+            ax.set_title(f"{name}: insufficient tail observations")
+            ax.set_xlabel("Backlog threshold x")
+            ax.set_ylabel(r"$\log\,\Pr(Q\geq x)$")
+            continue
         # Empirical linear fit over all plotted positive-survival points.
         fit=np.polyfit(xs,logp,1)
         theta=theta_star(config.FIXED_PE,beta,eta,0.5,1.0)

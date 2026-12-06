@@ -22,10 +22,15 @@ from .analytics import degraded_run_length
 
 def ci95(values: list[float]) -> tuple[float, float, float, float]:
     a = np.asarray(values, dtype=float)
-    mean = float(np.nanmean(a))
+    # Infeasible traces return NaN. Summaries are conditional on finite runs;
+    # use the actual number of finite runs for the uncertainty calculation.
+    a = a[np.isfinite(a)]
+    if len(a) == 0:
+        return (float("nan"),) * 4
+    mean = float(np.mean(a))
     if len(a) <= 1:
         return mean, 0.0, mean, mean
-    sd = float(np.nanstd(a, ddof=1))
+    sd = float(np.std(a, ddof=1))
     if sd == 0.0:
         return mean, sd, mean, mean
     half = float(student_t.ppf(0.975, len(a)-1) * sd / math.sqrt(len(a)))
@@ -255,6 +260,7 @@ def run_arrival_variability(mode: str = "full") -> tuple[pd.DataFrame, pd.DataFr
                 full_rows.append(dict(
                     arrival_model=arrival_name, CV=cv, condition=condition,
                     tau=tau, mean=mean, sd=sd, ci_lo=lo, ci_hi=hi,
+                    feasible_reps=int(np.isfinite(vals).sum()), total_reps=reps,
                 ))
 
     full = pd.DataFrame(full_rows)

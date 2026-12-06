@@ -9,7 +9,8 @@ from .config import PI_D, PI_N
 from .model import (
     original_state_probabilities, generate_escalation_trace,
     generate_arrivals, fast_path_completion, violation_rate,
-    prepare_trace, stable_seed
+    prepare_trace, stable_seed, backlog_samples_regular, minimum_feasible_rate,
+    multiplicative_state_probabilities
 )
 from .analytics import theta_star, degraded_run_length
 
@@ -43,9 +44,13 @@ def run_validations(verbose: bool = True):
     check("regular fast path exact", np.allclose(b,a+0.2))
 
     # 5. No-backlog boundary produces no full-strength waiting
-    tr=prepare_trace(warmup=10,measured=1000,tau=0.2,pe=0.2,beta=1.0,eta=0.95,seed=1)
-    miss=violation_rate(tr.arrivals,tr.completion,tr.escalates,tr.warmup,1.0,5.0)
-    check("no-backlog boundary finite", np.isfinite(miss))
+    # All requests escalate: strongest possible regular-arrival stress case.
+    escalates = np.ones(32, dtype=np.uint8)
+    q = backlog_samples_regular(escalates, 0, 1.0, 1.0)
+    a = generate_arrivals(len(escalates), "regular", seed=1)
+    b = fast_path_completion(a, 0.2)
+    miss = violation_rate(a, b, escalates, 0, 1.0, 1.25)
+    check("no-backlog boundary (all escalations)", np.all(q == 0.0) and miss == 0.0)
 
     # 6. Stationary degraded fraction
     n=300_000
@@ -100,6 +105,29 @@ def run_validations(verbose: bool = True):
     # 14. iid analytical theta* = log 9 for PE=.1, SE=2, Delta=1
     theta=theta_star(0.10,0.0,0.0,0.5,1.0)
     check("iid theta*=log 9", abs(theta-math.log(9))<1e-8)
+
+    # Additional deterministic checks, matching the mathematical recursions.
+    pattern = np.array([1, 1, 0, 0, 1, 0], dtype=np.uint8)
+    expected_q = np.array([0., 1., 2., 1., 0., 1.])
+    check("hand-worked backlog sequence", np.array_equal(
+        backlog_samples_regular(pattern, 0, 0.5), expected_q))
+    a = generate_arrivals(len(pattern), "regular", seed=1)
+    b = fast_path_completion(a, 0.2)
+    # Latencies: 2.2, 3.2, 0.2, 0.2, 2.2, 0.2.
+    check("hand-worked end-to-end deadline misses", abs(
+        violation_rate(a, b, pattern, 0, 0.5, 2.5) - 1/6) < 1e-12)
+    check("overloaded backlog grows", np.array_equal(
+        backlog_samples_regular(np.ones(8, dtype=np.uint8), 0, 0.5),
+        np.arange(8, dtype=float)))
+    _, e = generate_escalation_trace(n, 0.1, 0.1, 0.98, 321)
+    check("beta=0 empirical iid", abs(np.corrcoef(e[:-1], e[1:])[0,1]) < 0.02)
+    pn, pd = multiplicative_state_probabilities(0.10, 3.0)
+    check("responsive model mean preservation", abs(PI_N*pn+PI_D*pd-0.10)<1e-12
+          and abs(pd-0.30)<1e-12)
+    tr = prepare_trace(warmup=0, measured=1, tau=0.2, pe=1.0,
+                       beta=0.0, eta=0.0, seed=1)
+    rate = minimum_feasible_rate(tr, 2.2, 0.0)
+    check("bisection on one request", 0.5 <= rate <= 0.500002)
 
     if verbose:
         print(f"\n{len(passed)} validation checks passed.")

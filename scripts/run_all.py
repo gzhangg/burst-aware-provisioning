@@ -6,6 +6,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import sys
+
+# Also support direct execution via python scripts/<script>.py.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.validate import run_validations
 from src.experiments import (
