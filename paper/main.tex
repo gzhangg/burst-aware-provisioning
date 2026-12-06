@@ -1,0 +1,1785 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs,array,tabularx}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{cite}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\captionsetup{font=small,labelfont=bf}
+
+\title{\textbf{Burst-Aware Provisioning for Progressive Protection Under Tail-Latency Constraints}\\[0.35em]\Large --- Analysis and an Exploratory Conditional-Execution Extension}
+\author{Gianna Zhang}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+As information infrastructure becomes increasingly data-centric, ever-growing volumes of data must be transferred, accessed, and stored efficiently and reliably. Progressive protection reduces common-case overhead by allowing most data operations to complete through a lightweight fast path while sending only difficult cases to slower full-strength processing. When difficult cases occur close together, however, they can build backlog and increase tail latency even if their average frequency is unchanged. This paper develops a mechanism-agnostic queueing and simulation framework for studying that effect. A mean-preserving two-state model separates average escalation frequency from temporal concentration, allowing burst severity and persistence to vary without changing mean full-strength load. Under regular arrivals, the model yields three interpretable provisioning boundaries and an analytical backlog tail-decay rate. Simulations show that burstiness can substantially increase the full-strength capability needed to meet a finite tail-latency target: across tail-violation targets from \(10^{-4}\) to \(10^{-2}\), the severe-to-iid provisioning ratio ranges from about \(1.9\times\) to \(2.8\times\), with a baseline value of about \(2.2\times\). The co-design result is more model-dependent: an extreme degraded-state model makes additional fast-path processing nearly ineffective, whereas a multiplicative variant in which degraded requests remain fast-path responsive restores much of that benefit. A diminishing-returns fast-path tradeoff also changes the location and shape of low-capability operating regions. The results show that progressive-protection systems should be provisioned for temporal concentration, while the exact fast-path/full-strength balance depends on how difficult cases respond to additional fast-path effort. Motivated by this analysis, we also examine a small architectural extension in which full-strength processing may begin before fast-path completion and is canceled if unnecessary. An idealized overlap bound explains when early execution can help. In exploratory Poisson-arrival simulations, simple deadline-window and burst-informed triggering policies reduce required full-strength capacity by only about 2--3\% in selected settings, with smaller or negligible gains elsewhere. This preliminary finding highlights a distinction between predicting escalation and finding an opportunity to execute useful recovery work early.
+\end{abstract}
+
+\noindent\textbf{Keywords:} tail latency; progressive protection; burstiness; queueing; reliability
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Introduction}
+As information infrastructure becomes increasingly data-centric, systems must
+transfer, access, and store growing volumes of data while maintaining both
+reliability and low latency. Stronger protection can improve reliability, but
+applying expensive protection uniformly can impose substantial latency,
+bandwidth, energy, or capacity overhead. \textbf{Progressive
+protection}~\cite{park2021read_retry,chen2025ldpc_syndrome,udipi2012lotecc,fricke2009harq}
+addresses this tradeoff by allowing most data operations to complete through a
+lightweight fast path while sending only difficult cases to a slower,
+full-strength path for additional processing, such as stronger decoding,
+rereading, or retransmission.
+
+This design reduces common-case overhead, but it introduces an important
+tail-latency challenge. If several difficult cases occur close together in time,
+work can accumulate at the slower full-strength path, increasing queueing delay.
+Because tail latency can determine system performance even when average latency
+remains low~\cite{dean2013tail}, provisioning the full-strength path based only
+on the average frequency of difficult cases may be insufficient. The temporal
+pattern of those cases may matter just as much as their average frequency.
+
+This paper studies an abstract architecture intended to capture this broad class
+of systems. Each incoming request first passes through a
+\textbf{low-latency fast path}, which is sufficient for most requests. A small
+fraction then escalates to \textbf{longer-latency full-strength processing}.
+The framework does not depend on the specific protection mechanism; the
+full-strength path may represent stronger decoding, rereading, retransmission,
+or another expensive fallback action.
+
+The paper asks two primary questions and one exploratory architectural question:
+
+\begin{quote}
+\textbf{How much full-strength processing capability is needed when difficult
+cases occur in bursts rather than independently, even if their average
+frequency is the same?}
+
+\medskip
+
+\textbf{How does burstiness affect whether additional fast-path processing is
+worthwhile?}
+
+\medskip
+
+\textbf{Can selectively starting full-strength protection before fast-path
+completion mitigate the tail-safe provisioning requirement without excessive
+speculative work?}
+\end{quote}
+
+These questions arise because the same average escalation rate can correspond
+to very different temporal patterns. In one system, difficult cases may be
+mostly isolated; in another, the same number of difficult cases may arrive in
+clusters. The clustered system can build a much larger backlog at the
+full-strength path even though both systems generate the same amount of
+full-strength work on average. Figure~\ref{fig:progressive-protection}
+illustrates this difference.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]
+  {../figures/fig1_progressive_protection.png}
+  \caption{Progressive protection architecture and the burstiness problem.
+  Most data operations complete through a lightweight fast path, while
+  difficult cases proceed to a slower full-strength path. Even at the same
+  average escalation rate, more temporally concentrated escalations can create
+  larger backlogs and increase tail latency.}
+  \label{fig:progressive-protection}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Established foundations and the distinct questions investigated here.
+The comparison identifies the scope of the study, not a claim that the underlying
+queueing or speculative-execution techniques are new.}
+\label{tab:positioning}
+\small
+\begin{tabularx}{\linewidth}{@{}p{0.21\linewidth}X X@{}}
+\toprule
+\textbf{Research area} & \textbf{Established foundation} & \textbf{Focus of this study} \\
+\midrule
+Progressive protection & Fast protection with a stronger fallback reduces common-case work~\cite{park2021read_retry,udipi2012lotecc}. & Capacity planning for a shared full-strength path when fallback events cluster. \\
+Correlated queueing & Dependent workload changes backlog tails and delay~\cite{glynn1994logarithmic,anick1982stochastic}. & Compare finite deadline-constrained provisioning at the same mean fallback rate. \\
+Fast-path co-design & Additional fast-path effort can change fallback frequency. & Test whether the capacity tradeoff survives alternative degraded-state response models. \\
+Speculative scheduling & Early or redundant work may improve latency but can also cause congestion~\cite{dean2013tail,primorac2021hedge}. & Preliminary examination of how useful overlap, escalation prediction, and shared recovery capacity interact. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+This paper makes three main contributions. First, it develops a
+mean-preserving two-state model that varies burst severity and persistence while
+holding the average escalation probability fixed. This allows the effect of
+temporal concentration to be studied without simultaneously changing the
+average load on the full-strength path. Second, it applies established
+queue-tail theory~\cite{glynn1994logarithmic,miyazawa2012wiener} to identify
+interpretable provisioning boundaries and characterize how persistence changes
+the probability of large backlogs. Third, it uses simulation to test how these
+analytical ideas translate to finite tail-latency constraints and how sensitive
+the fast-path/full-strength tradeoff is to modeling assumptions. A separate,
+exploratory architectural extension then asks whether conditional concurrent
+execution can convert advance knowledge of likely escalations into lower
+tail-safe capacity, and identifies a direct-overlap limit that constrains the
+benefit.
+
+The results separate a robust conclusion from a model-dependent one. The robust
+result is that temporal concentration can substantially increase the
+full-strength capability required even when average escalation frequency is
+unchanged. At the baseline target \(\varepsilon=10^{-3}\), the severe
+persistent case requires about \(2.2\times\) the iid capability; across
+\(\varepsilon\in[10^{-4},10^{-2}]\), the tested ratio ranges from about
+\(1.9\times\) to \(2.8\times\). The exact co-design conclusion is more
+conditional. Under the original severity model, severe degraded periods make
+additional fast-path effort nearly ineffective by construction. When degraded
+requests are instead allowed to remain responsive to fast-path effort, that
+flattening largely disappears. A separate diminishing-returns tradeoff changes the shape and location of
+low-capability operating regions, showing that the preferred fast-path/full-strength
+balance depends on both burstiness and the shape of the underlying protection
+tradeoff. Together, these results support burst-aware provisioning while
+clarifying which co-design conclusions are structural and which depend on the
+chosen protection model. The conditional-execution pilot is intentionally smaller
+than the provisioning study: it reports preliminary scheduling observations,
+not a new optimal-control theorem or a general hardware performance claim.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Background and Related Work}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Tail latency and rare expensive work}
+
+Tail latency can determine system performance even when average latency remains low. Dean and Barroso~\cite{dean2013tail} showed that rare slow operations can have a disproportionate effect on end-to-end response time in large-scale systems, especially when delays propagate along a critical path or across many parallel operations. This observation is directly relevant to progressive protection. Most data operations complete through the fast path, while only a small fraction require longer full-strength processing. Although these escalations may contribute little to average work, their effect on high-percentile latency can be much larger when several difficult cases occur close together in time. In that case, new escalations may arrive before earlier full-strength work has completed, causing backlog to build and adding queueing delay.
+
+The key point is that average escalation frequency does not capture this temporal structure. Two systems can generate the same amount of full-strength work over a long period while producing very different tail latency if one system receives mostly isolated escalations and the other receives clustered ones. For progressive-protection systems, provisioning therefore depends not only on how much full-strength work is generated on average, but also on how that work is distributed over time. This paper focuses on that gap between average load and temporal concentration: {\it how bursty escalation patterns change backlog formation, tail latency, and the processing capability needed at the full-strength path.}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Progressive and adaptive protection in real systems}
+
+As systems scale, maintaining reliability without imposing excessive
+performance or resource overhead becomes increasingly important. Prior studies
+of large-scale memory systems, for example, have documented the prevalence and
+diversity of memory errors and the resulting need for stronger resilience
+mechanisms~\cite{sridharan2015memory,meza2015revisiting}. Applying the strongest
+available protection to every operation, however, can be unnecessarily
+expensive when most operations do not require it. A common response is to adapt the amount of protection to the difficulty of the
+operation or the observed system state. In memory systems, Shin et
+al.~\cite{shin2017adaptive} proposed reconfigurable ECC that adjusts protection
+strength to reduce overhead, while Stealth ECC~\cite{lee2022stealth} uses
+data-width properties to select among different protection strengths.
+LOT-ECC~\cite{udipi2012lotecc} similarly demonstrates that reliability
+mechanisms can be organized in tiers rather than applied uniformly across the
+entire memory system. The same general principle appears in storage systems. NAND-flash controllers
+often attempt a relatively inexpensive read or decoding step first and invoke
+additional read-retry or stronger decoding only when the initial attempt is
+insufficient. Prior work has studied progressive-precision LDPC~(low-density parity-check) code decoding and read-retry techniques specifically to reduce the latency cost of these more
+expensive fallback operations~\cite{zhao2012ldpc_latency,park2021read_retry,chen2025ldpc_syndrome}. These mechanisms naturally create a fast common case
+and a slower path for difficult data accesses.
+
+Related ideas also appear in communication systems. Hybrid error-control
+schemes combine forward error correction with retransmission or additional
+redundancy when the initial transmission cannot be recovered
+successfully~\cite{subramanian2007hybrid_fec,fricke2009harq}. Although the
+underlying mechanisms differ from memory and storage protection, the
+architectural pattern is similar: most operations complete with relatively
+little protection overhead, while a smaller fraction require additional,
+more expensive processing.
+
+These examples motivate the broader abstraction used in this paper:
+\textbf{progressive protection}. The framework does not assume a particular
+ECC code, parity layout, decoder, storage technology, or communication
+protocol. Instead, it represents systems in which a low-latency fast path is
+sufficient for most operations and difficult cases escalate to a
+longer-latency full-strength path.
+
+The focus of this work is therefore not the design of the underlying protection
+mechanism itself, but the system-level consequences of this staged structure.
+In particular, once difficult cases require additional full-strength
+processing, their temporal pattern becomes important. If escalations are
+clustered rather than isolated, work can accumulate at the full-strength path,
+increasing queueing delay and changing the processing capability required to
+meet a tail-latency target. The following sections study that provisioning
+problem independently of any particular protection implementation.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Bursty escalation demand and queue-tail modeling}
+
+The difficult cases that trigger full-strength processing are not necessarily
+independent over time. Temporary operating changes, access locality, correlated
+faults, or repeated interaction with a weak region can make escalations more
+likely to occur close together. Memory systems provide one concrete example:
+prior work shows that on-die ECC can alter the statistical structure of
+externally visible errors~\cite{patel2021harp}, while other ECC studies
+explicitly treat burst errors as a distinct reliability pattern~\cite{shin2025dbb}.
+These results do not directly demonstrate temporal escalation clustering, but
+they support the broader point that independence should not be assumed
+universally.
+
+Temporal dependence matters because the full-strength path behaves like a
+queue. Difficult requests add work, while the full-strength processor removes
+that work over time. Two systems can therefore have the same average escalation
+rate but very different backlog behavior if one receives mostly isolated
+escalations while the other receives clustered ones. In the clustered case,
+new full-strength work may arrive before earlier work has been completed,
+causing backlog to build and increasing tail latency. Established queueing theory provides a natural framework for studying this
+effect. Glynn and Whitt~\cite{glynn1994logarithmic} characterize steady-state
+queue tails for dependent input processes, while Miyazawa and
+Zwart~\cite{miyazawa2012wiener} develop related results for workloads driven by
+an underlying stochastic environment. Earlier work on Markov-modulated queues
+also shows that temporal dependence can substantially change buffer and delay
+tails even when the average offered load is unchanged
+~\cite{anick1982stochastic,kesidis1993effective}.
+
+This paper builds on those established results rather than proposing a new
+queueing theorem. The two-state nominal/degraded process introduced in
+Section~3 is a simple abstraction of temporal concentration: it allows burst
+severity and persistence to vary while holding the average escalation
+probability fixed. This makes it possible to isolate how burstiness changes
+backlog formation, tail latency, and the processing capability required at the
+full-strength path.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Speculative execution and the distinction from this study}
+
+Early or redundant execution has been investigated in latency-sensitive
+services. For example, Dean and Barroso discuss hedged requests as a way to
+limit tail effects~\cite{dean2013tail}, while Primorac and colleagues show
+that additional hedging can also worsen congestion and investigate scheduling
+policies for that tradeoff~\cite{primorac2021hedge}. We do not introduce
+speculation as a new general technique. Our narrower question is whether an
+independently executable strong protection path can usefully overlap a
+still-running lightweight path, under the same burst-sensitive recovery-capacity
+constraint studied in the main analysis. The exploratory comparison in
+Section~\ref{sec:conditional-execution} is intentionally limited to simple
+transparent triggers rather than a new scheduling algorithm.
+
+\section{System and Protection Model}
+This section formalizes the progressive-protection architecture introduced
+earlier. We first define the two-stage processing model and the tail-latency
+constraint, then characterize the average load on the full-strength path, and
+finally introduce a mean-preserving burst model that separates average
+escalation frequency from temporal concentration. These definitions provide
+the basis for the analytical results in Section~4.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Two-stage architecture}
+\label{sec:two-stage-architecture}
+We model a sequence of incoming requests indexed by \(i\), and let \(A_i\) denote the arrival time of request \(i\). Every request receives fast-path protection with service time \(\tau\). Let \(B_{i}\) denote the fast-path completion time. With a single FCFS~(first-come, first-served) fast-path processor,
+
+\[B_{i} = \max\{ A_{i},B_{i - 1}\} + \tau.\]
+
+The long-run request arrival rate is \(\lambda\). A necessary mean-stability condition for the fast path is
+
+\[\lambda\cdot \tau < 1.\]
+
+After the fast path, a request either completes or requests full-strength processing. We represent the tradeoff between fast-path effort and escalation frequency by a monotone function
+
+\[P_{E}(\tau) = \Pr\left( \text{request requires full-strength processing after fast-path effort }\tau \right).\]
+
+The model allows \(P_E(\tau)\) to take any monotone form determined by the underlying protection mechanism. Numerical co-design later uses a representative monotone curve only to study structural robustness. All operating points on \(P_{E}(\tau)\) are assumed to satisfy the same underlying protection/correctness requirement. \(P_{E}\) is the probability of invoking the full-strength fallback path, not an uncorrected-error probability; varying \(\tau\) therefore trades fast-path work against fallback frequency rather than weakening the protection target.
+
+Let \(\mu_E\) denote the processing capability of the full-strength path,
+measured in requests per unit time. Under the deterministic-service assumption,
+each escalated request requires the same service time
+\[
+S_E=\frac{1}{\mu_E}.
+\]
+
+Define the generated full-strength service demand
+\[Y_{i} = \left\{ \begin{matrix}
+S_{E}, & \text{if request }i\text{ escalates}, \\
+0, & \text{otherwise}.
+\end{matrix} \right.\ \]
+
+Let \(Q_i\) denote the amount of unfinished work waiting at the full-strength path when request \(i\) reaches it at time \(B_i\). The exact
+workload recursion is
+
+\[Q_{i + 1} = \max\left\{ 0,\mspace{6mu} Q_{i} + Y_{i} - \left( B_{i + 1} - B_{i} \right) \right\}.\]
+
+The final completion time is
+
+\[C_{i} = \left\{ \begin{matrix}
+B_{i}, & Y_{i} = 0, \\
+B_{i} + Q_{i} + S_{E}, & Y_{i} = S_{E},
+\end{matrix} \right.\ \]
+
+and end-to-end latency is
+
+\[T_{i} = C_{i} - A_{i}.\]
+
+The system is required to satisfy a tail constraint
+
+\[\Pr(T > L) \leq \varepsilon,\]
+
+where \(L\) is the deadline and \(\varepsilon\) is the allowed violation
+probability.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Mean full-strength load}
+We first characterize the average demand placed on the full-strength path, which provides the baseline stability requirement before considering burstiness. At a fixed fast-path operating point \(\tau\), the mean escalation request rate is
+
+\[\lambda_{E}(\tau) = \lambda \cdot P_{E}(\tau).\]
+
+Mean stability of the full-strength stage requires
+
+\[\lambda \cdot P_{E}(\tau) < \mu_{E}.\]
+
+This condition controls only the average load. It cannot distinguish iid~(independent and identically distributed) escalations from bursty escalations with the same overall
+\(P_{E}(\tau)\).
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Mean-preserving burst environment} We next introduce temporal dependence while holding the average escalation probability fixed, allowing the effect of burstiness to be isolated from changes in mean load. Let \(Z_i \in \{N,D\}\) denote the protection environment for request \(i\), where \(N\) is the nominal state and \(D\) is the degraded state. Let \(\pi_N\) and \(\pi_D\) denote the long-run fractions of requests that occur in the nominal and degraded states, respectively, with
+\[
+\pi_N+\pi_D=1.
+\]
+
+We use \(\beta \in [0,1]\) to control the severity of the difference between these two states: larger \(\beta\) means a greater contrast between nominal and degraded escalation probabilities. Hence, we can express the state-dependent escalation probabilities as
+
+\[
+p_N(\tau,\beta)
+=
+\Pr\!\left(\text{escalation} \mid Z_i=N\right),
+\]
+
+\[
+p_D(\tau,\beta)
+=
+\Pr\!\left(\text{escalation} \mid Z_i=D\right).
+\]
+
+with \(p_{D} \geq p_{N}\). The construction preserves the same overall
+escalation probability:
+
+\[P_{E}(\tau) = \pi_{N}\cdot p_{N}(\tau,\beta) + \pi_{D}\cdot p_{D}(\tau,\beta).\]
+
+Burst severity is parameterized by \(0 \leq \beta \leq 1\):
+
+\[p_{D}(\tau,\beta) = P_{E}(\tau) + \beta\left\lbrack 1 - P_{E}(\tau) \right\rbrack,\]
+
+\[p_{N}(\tau,\beta) = \frac{P_{E}(\tau) - \pi_{D}\cdot p_{D}(\tau,\beta)}{\pi_{N}}.\]
+
+At \(\beta = 0\), the nominal and degraded states have the same escalation probability \(P_E\), so requests are equally likely to escalate in either state.  At maximum severity, \(\beta=1\), every request in the degraded state escalates, so the degraded state alone contributes an escalation probability of \(\pi_D\). To preserve the overall escalation probability \(P_E(\tau)\), we must therefore have
+\[
+\pi_D \le P_E(\tau).
+\]
+Because the study evaluates a range of fast-path operating points \(\tau \in \mathcal{D}_\tau\), we choose \(\pi_D\) so that this condition holds throughout the entire sweep:
+\[
+\pi_D \leq \min_{\tau \in \mathcal{D}_{\tau}} P_E(\tau).
+\]
+This ensures that the full severity range \(0\le\beta\le1\) remains feasible at every tested operating point.
+
+Burst persistence is parameterized by \(0 \leq \eta < 1\) through the
+retain-or-redraw transition matrix
+
+\[P_{\eta} = \begin{bmatrix}
+1 - \pi_{D}(1 - \eta) & \pi_{D}(1 - \eta) \\
+\pi_{N}(1 - \eta) & 1 - \pi_{N}(1 - \eta)
+\end{bmatrix}.\]
+
+At \(\eta = 0\), the environment is redrawn independently for each request and
+escalation reduces to iid Bernoulli with mean \(P_{E}\). As
+\(\eta \rightarrow 1\), state runs become long. The mean degraded-state
+run length is
+
+\[L_{D} = \frac{1}{\pi_{N}(1 - \eta)}.\]
+
+To quantify burstiness, we examine how full-strength demand is correlated across successive requests. Positive correlation means that escalations are more likely to occur close together in time, giving the full-strength path less opportunity to drain between difficult requests and increasing the potential for backlog buildup. The expected full-strength demand depends on the environment state. If request \(i\) occurs in the nominal state,
+\[
+\mathbb{E}[Y_i \mid Z_i=N] = S_E p_N,
+\]
+whereas in the degraded state,
+\[
+\mathbb{E}[Y_i \mid Z_i=D] = S_E p_D.
+\]
+
+Because escalation decisions are independent once the environment-state sequence
+is fixed, any correlation between \(Y_i\) and \(Y_{i+k}\) comes from persistence
+in the environment process itself. For the retain-or-redraw model, the state
+correlation decays geometrically with lag as \(\eta^k\). This gives, for
+\(k \ge 1\),
+\[
+\operatorname{Cov}(Y_i,Y_{i+k})
+=
+S_E^2 \pi_N \cdot \pi_D \cdot
+\left(p_D-p_N\right)^2
+\eta^k.
+\]
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Analytical Results for Regular Arrivals} We begin with regular arrivals because they isolate the effect of bursty escalation demand from variability in the arrival process. In this setting, the fast path does not queue, which allows us to derive simple architectural thresholds and characterize how burst severity and persistence affect the full-strength backlog tail. Stochastic arrivals are considered later as a robustness extension.
+
+Let \(A_i\) denote the arrival time of request \(i\). Under regular arrivals, successive requests are separated by a constant interarrival time \(\Delta\), so
+\[
+A_i = i\cdot \Delta,
+\qquad
+\lambda = \frac{1}{\Delta},
+\]
+where \(\lambda\) is the request arrival rate. Let \(\tau\) denote the fast-path processing time. We assume
+\[
+\tau < \Delta,
+\]
+so each request completes fast-path processing before the next request arrives and the fast path never queues.
+
+Let \(B_i\) denote the time at which request \(i\) completes fast-path processing. Because every request spends the same time \(\tau\) on the fast path and the fast path does not queue,
+\[
+B_i = A_i + \tau.
+\]
+Therefore, successive requests reach the full-strength stage exactly \(\Delta\) time units apart:
+\[
+B_{i+1}-B_i=\Delta.
+\]
+
+This fixed spacing makes the evolution of the full-strength backlog especially simple. Recall that \(Q_i\) is the amount of unfinished work at the full-strength path just before request \(i\) contributes any additional demand, and \(Y_i\) is the full-strength service demand generated by request \(i\). After request \(i\) arrives, the backlog becomes \(Q_i+Y_i\). During the next \(\Delta\) time units, the full-strength processor can work on that backlog, reducing it by up to \(\Delta\). Hence the backlog seen by the next request is
+
+\[
+Q_{i+1}
+=
+\max\left\{0,\,
+Q_i+Y_i-\Delta
+\right\}.
+\]
+
+The maximum with zero reflects the fact that the backlog cannot become negative: if the full-strength processor finishes all outstanding work before request \(i+1\) arrives, it simply remains idle for the rest of the interval.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Three architectural thresholds} The regular-arrival model reveals three distinct provisioning thresholds, each answering a different systems question. The first determines whether the full-strength path is stable on average, the second identifies when a degraded interval is locally overloaded, and the third gives the condition under which no backlog can form at all. Distinguishing these thresholds clarifies why a system can be globally stable yet still suffer poor tail latency under persistent bursts.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsubsection{Global mean-stability floor} The first threshold asks a basic question: is the full-strength path able to process incoming escalation work faster than that work is generated on average?
+
+Each request generates full-strength service demand \(Y_i\). Under the regular-arrival model, successive requests are separated by \(\Delta\) time units, so the full-strength processor has \(\Delta\) time units to reduce its backlog between consecutive requests. The average change in workload per request is therefore
+\[
+\mathbb{E}\!\left[Y_i-\Delta\right]
+=
+P_E(\tau)S_E-\Delta,
+\]
+because a request escalates with probability \(P_E(\tau)\), and an escalated request requires service time \(S_E=1/\mu_E\).
+
+For the backlog to remain stable in the long run, the average incoming work must be smaller than the available processing time:
+
+\[
+P_E(\tau)\cdot S_E < \Delta.
+\]
+
+Using \(S_E=1/\mu_E\) and \(\lambda=1/\Delta\), this condition becomes
+
+\[
+\mu_E > \lambda\cdot P_E(\tau).
+\]
+
+Thus, the full-strength processing capability must exceed the average rate at which requests escalate. This condition guarantees only mean stability; it does not determine whether bursty escalations can still create large temporary backlogs.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsubsection{No-backlog boundary} The previous condition guarantees only that the full-strength path is stable on average. Under regular arrivals, we can identify a stronger condition under which no full-strength backlog can form at all. Recall that successive requests reach the full-strength path \(\Delta\) time units apart. If the service time of one escalated request satisfies
+\[
+S_E \leq \Delta,
+\]
+then even when a request escalates, the full-strength processor can finish that request before the next request arrives. Therefore, starting from an empty queue, \(Q_0=0\), the backlog remains zero for every subsequent request:
+\[
+Q_i=0
+\qquad \text{for all } i.
+\]
+Using \(S_E=1/\mu_E\) and \(\lambda=1/\Delta\), this condition is equivalent to
+\[
+\boxed{
+\mu_E \geq \lambda
+\quad \Rightarrow \quad
+Q_i=0 \text{ for all } i.
+}
+\]
+This is the \emph{no-backlog boundary}. Above this boundary, an escalated request never waits behind earlier full-strength work, even if escalations occur in consecutive requests. As a result, the temporal ordering of escalations cannot create queueing delay in the full-strength path.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsubsection{Degraded-state local-stability boundary} Global mean stability considers the workload averaged across both nominal and degraded states. However, a system that is stable on average can still temporarily accumulate backlog if the degraded state persists for a sufficiently long time. We therefore ask a second question: when the system remains in the degraded state, can the full-strength path keep up with the escalation demand generated during that interval?
+
+In the degraded state, each request escalates with probability \(p_D(\tau,\beta)\). Because requests arrive at rate \(\lambda\), the average rate at which full-strength work is generated during a degraded interval is \(\lambda p_D(\tau,\beta)\). Relative to the full-strength processing capability \(\mu_E\), the degraded-state utilization is
+\[
+\rho_D
+=
+\frac{\lambda\cdot p_D(\tau,\beta)}{\mu_E}.
+\]
+
+If \(\rho_D < 1\), the full-strength path can process degraded-state demand faster than it is generated on average, so a sufficiently long degraded interval tends to drain rather than build backlog. If \(\rho_D > 1\), the opposite is true: while the degraded state persists, full-strength work is generated faster than it can be processed, causing the backlog to grow on average.
+
+This gives the \emph{degraded-state local-stability boundary}
+\[
+\boxed{
+\mu_E = \lambda\cdot p_D(\tau,\beta).
+}
+\]
+The importance of this boundary is that it can differ substantially from the global mean-stability condition. In particular, when
+
+\[
+\lambda P_E(\tau)
+<
+\mu_E
+<
+\lambda\cdot p_D(\tau,\beta),
+\]
+
+the system is stable when averaged over nominal and degraded periods, but the full-strength backlog has positive drift during a sufficiently long degraded run. Persistent degraded periods can therefore create large temporary backlogs even though the system is globally stable.
+
+The three thresholds now divide the regular-arrival model into three broad regions. Since
+\[
+P_E(\tau)
+\leq
+p_D(\tau,\beta)
+\leq
+1,
+\]
+their corresponding capability thresholds satisfy
+\[
+\lambda P_E(\tau)
+\leq
+\lambda p_D(\tau,\beta)
+\leq
+\lambda.
+\]
+
+The \textbf{mean-unstable region} is
+\[
+\mu_E \leq \lambda\cdot P_E(\tau),
+\]
+where the full-strength path cannot keep up with escalation demand even on average.
+
+The \textbf{stable but burst-sensitive region} is
+\[
+\lambda\cdot P_E(\tau)
+<
+\mu_E
+<
+\lambda,
+\]
+where the system is globally stable but backlog can still form. Within this region, the degraded-state boundary \(\mu_E=\lambda\cdot p_D(\tau,\beta)\) distinguishes two behaviors: above the boundary, degraded intervals drain on average; below it, sufficiently long degraded intervals accumulate work on average. Finally, the \textbf{no-backlog, burst-insensitive region} is
+
+\[
+\mu_E \geq \lambda,
+\]
+
+where even consecutive escalations can be completed before the next request reaches the full-strength path, so temporal concentration cannot create full-strength queueing delay. This hierarchy is important because mean stability alone does not reveal whether persistent difficult periods can produce the backlog that drives tail latency.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Analytical backlog-tail decay}
+
+The previous subsection tells us when the full-strength backlog is stable and
+when it can grow during degraded periods. We now ask a different question:
+\emph{when a large backlog occurs, how quickly does the probability of an even
+larger backlog decrease?} This rate of decrease gives a compact way to compare
+tail behavior across different burst settings.
+
+Under regular arrivals, each request contributes new full-strength work \(Y_i\),
+while the processor has \(\Delta\) time units to remove work before the next
+request arrives. We therefore define the net workload change
+
+\[
+X_i = Y_i-\Delta.
+\]
+
+If \(X_i>0\), that request adds to the backlog; if \(X_i<0\), the full-strength
+path has an opportunity to drain existing work.
+
+To apply an established queue-tail result, we use a standard mathematical tool
+called a \emph{moment-generating function} (MGF). For our purposes, the MGF is
+simply a way to summarize the possible workload changes while giving extra
+weight to unusually large positive changes. For environment state
+\(z\in\{N,D\}\), define
+
+\[
+g_z(\theta)
+=
+\mathbb{E}\!\left[e^{\theta X_i}\mid Z_i=z\right],
+\qquad \theta>0.
+\]
+
+In state \(z\), a request escalates with probability \(p_z\). Thus
+\(Y_i=S_E\) with probability \(p_z\) and \(Y_i=0\) otherwise, giving
+
+\[
+g_z(\theta)
+=
+e^{-\theta\Delta}
+\left[
+(1-p_z)+p_z e^{\theta S_E}
+\right].
+\]
+
+This expression describes the workload contribution of one request in a known
+environment state. To account for a sequence of requests, we must also include
+how the environment changes between the nominal and degraded states. Combining
+the two state-specific functions with the transition matrix \(P_\eta\) gives
+
+\[
+M(\theta)
+=
+\operatorname{diag}\!\left(g_N(\theta),g_D(\theta)\right)P_\eta.
+\]
+
+The entries of \(M(\theta)\) capture two effects at once: how much work tends to
+be generated in each state and how likely the environment is to remain in, or
+move between, those states.
+
+Because \(M(\theta)\) is a \(2\times2\) matrix with positive entries, it has one
+largest real eigenvalue. Let
+
+\[
+\Lambda(\theta)
+=
+\text{largest eigenvalue of }M(\theta).
+\]
+
+Established queue-tail theory~\cite{glynn1994logarithmic,miyazawa2012wiener}
+shows that, under the stable conditions considered here, there is a positive
+value \(\theta^\star\) satisfying
+
+\[
+\boxed{\Lambda(\theta^\star)=1.}
+\]
+
+This value determines the long-backlog tail:
+
+\[
+\boxed{
+\lim_{x\rightarrow\infty}
+\frac{1}{x}\log \Pr(Q>x)
+=
+-\theta^\star.
+}
+\]
+
+The most important point is the interpretation, not the limit notation itself.
+For large \(x\),
+
+\[
+\Pr(Q>x)
+\approx
+e^{-\theta^\star x}
+\]
+
+on a logarithmic scale. A larger \(\theta^\star\) means that the probability of
+a large backlog falls quickly; a smaller \(\theta^\star\) means a heavier tail
+and a greater chance of large queueing delay.
+
+The conditions needed by the cited queue-tail result are satisfied here because
+the environment has only two states, the workload increments are bounded, and
+the globally stable system has negative average workload drift. The technical
+details are summarized in the appendix. The theorem itself is established prior
+work; our use of it is to connect bursty progressive-protection demand to an
+interpretable tail-decay rate.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{How burstiness changes the tail}
+
+The tail-decay rate \(\theta^\star\) lets us compare burst settings that have the
+same average escalation probability. Because the environment has only two
+states, the largest eigenvalue \(\Lambda(\theta)\) can be written explicitly
+from the trace and determinant of the \(2\times2\) matrix \(M(\theta)\). The
+full algebra is given in the appendix; here we focus on the resulting systems
+interpretation.
+
+First, increasing the persistence parameter \(\eta\) makes nominal and degraded
+periods last longer. Across the two-state parameter range studied here, direct
+evaluation of the explicit largest-eigenvalue expression shows that greater
+persistence reduces the tail-decay rate:
+
+\[
+\boxed{
+\eta \uparrow
+\quad\Longrightarrow\quad
+\theta^\star \downarrow.
+}
+\]
+
+Thus, even though the long-run average escalation probability is unchanged,
+more persistent bursts make large backlogs more likely.
+
+Second, at fixed average escalation probability, increasing the severity
+parameter \(\beta\) increases the contrast between nominal and degraded periods.
+Across the parameter range studied here, numerical evaluation of the explicit
+two-state eigenvalue expression shows the same qualitative trend: stronger
+state contrast lowers the tail-decay rate. We therefore treat severity
+monotonicity as a property observed for this model and study range rather than
+as a new general theorem.
+
+Together, these results support the intuition behind the mean-preserving burst
+model: longer-lasting degraded periods, and in the tested model stronger state
+contrast, make large backlogs more likely without increasing the average
+escalation rate.
+
+The high-persistence limit connects this tail result directly to the
+degraded-state local-stability boundary derived earlier. As
+\(\eta\rightarrow1\), degraded runs can become very long, so tail behavior is
+increasingly controlled by the degraded state. If
+
+\[
+p_D S_E \geq \Delta
+\qquad\Longleftrightarrow\qquad
+\mu_E\leq\lambda p_D,
+\]
+
+then the full-strength path cannot keep up with degraded-state demand on average.
+In this case,
+
+\[
+\theta^\star\rightarrow0
+\qquad\text{as}\qquad
+\eta\rightarrow1,
+\]
+
+meaning that the backlog tail becomes progressively slower to decay. If the
+degraded state is locally stable instead, \(\theta^\star\) remains positive.
+
+Figure~\ref{fig:tail-exponent} illustrates these trends. When \(\beta=0\), the
+nominal and degraded states have the same escalation probability, so persistence
+has no effect. Once the two states differ, increasing persistence steadily lowers
+\(\theta^\star\), with the strongest effect under severe bursts.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.9\linewidth]{../figures/fig2_tail_exponent.png}
+  \caption{Analytical backlog tail-decay rate under the normalized regular-arrival model. Persistence has no effect when $\beta=0$ because the two states have identical escalation probabilities. With state contrast, increasing $\eta$ reduces $\theta^{\star}$, so large-backlog probabilities decay more slowly. Fixed normalized values: $P_E=0.10$, $\pi_D=0.05$, $\Delta=1$, and $\mu_E=0.5$.}
+  \label{fig:tail-exponent}
+\end{figure}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\subsection{Simulation check of the analytical tail-decay rate}
+
+To check whether the analytical tail-decay prediction is visible in finite simulations, the regular-arrival model was simulated at \(\mu_E=0.5\) for four representative burst settings, with 100,000 warm-up and 1,500,000 measured requests per case. Because the backlog is integer-valued in this experiment, we fit \(\log\Pr(Q\geq x)\) at distinct integer thresholds with positive empirical survival probabilities. The fitted decay rates are 2.239 (iid), 0.641 (moderate), 0.179 (strong), and 0.0501 (severe), with relative differences from the analytical rates of 1.9\%, 4.0\%, 12.0\%, and 9.3\%, respectively. Figure~\ref{fig:tail-slope} supports the predicted ordering; the finite-sample estimates depend on the fitting range and the number of observed tail events. The theoretical lines are anchored to the empirical curves for visual comparison: theory predicts the asymptotic slope, not the finite-\(x\) intercept.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../figures/fig3_tail_slope_validation.png}
+  \caption{Fresh full-budget simulated backlog tails and analytical slopes $-\theta^{\star}$, using distinct integer thresholds. The four cases use $\mu_E=0.5$ and the same normalized regular-arrival model as Figure~\ref{fig:tail-exponent}. The simulated decay rates preserve the predicted ordering; the fitted slopes need not equal the asymptotic rates exactly.}
+  \label{fig:tail-slope}
+\end{figure}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Experimental Methodology}
+
+This section describes the simulation studies used to connect the analytical
+model to finite tail-latency constraints. The main experiments use regular
+arrivals so that protection-side burstiness can be isolated cleanly; arrival
+variability is tested separately as a robustness extension.
+
+\subsection{Validation discipline}
+
+The simulator was tested against exact identities and hand calculations. The revised validation suite passes 20 checks, including regular fast-path timing, a hand-worked backlog sequence and deadline-miss probability, stationary state fractions, transition probabilities, preserved mean escalation probability, degraded-run length, covariance decay, both iid limits, the \(\mu_E\geq\lambda\) no-backlog boundary under consecutive escalations, overloaded backlog growth, the iid analytical decay rate, the responsive-model mean identity, a single-request bisection check, and fixed-seed reproducibility. These checks validate selected properties of the implementation; they do not establish correctness for all possible workloads.
+
+The primary provisioning and co-design results in Figures~\ref{fig:tail-safe-rate}--\ref{fig:runlength-scaling} and Table~\ref{tab:fixed-mean-results} retain the original archived simulation outputs. A fresh full-budget rerun supports their qualitative conclusions but does not reproduce every archived value exactly. The largest relative difference across the compared principal rate and ratio columns is approximately 2.7\%. The tail-slope experiment in Section~4.4 and the arrival-variability extension in Appendix~\ref{app:arrival-robustness} instead use the fresh rerun; both sets of outputs and the comparison audit accompany this draft.
+
+All finite tail-latency results are reported as \textbf{simulation estimates},
+not as theorems. Analytical statements are separated explicitly from numerical
+observations.
+
+\subsection{Fixed-mean provisioning study}
+
+The primary controlled study fixes
+\[
+\Delta=1,\qquad
+\lambda=1,\qquad
+\tau=0.2,\qquad
+P_E=0.10,
+\]
+with \(\pi_D=0.05\), deadline \(L=5\), and baseline target
+\(\varepsilon=10^{-3}\). This is a deliberately separate normalization:
+\(P_E=0.10\) is fixed independently of \(\tau\) and is \emph{not} taken from the
+co-design curve introduced later. The fixed-mean and co-design experiments
+therefore should not be interpreted as operating points on the same
+\(P_E(\tau)\) relation.
+
+Severity and persistence vary while the theoretical average escalation
+probability remains \(0.10\). The grid is
+\[
+\beta\in\{0,0.25,0.50,0.75,1.00\},
+\qquad
+\eta\in\{0,0.25,0.50,0.75,0.90,0.95,0.98\}.
+\]
+Each point uses ten independent replications with \(100{,}000\) warm-up
+requests and \(400{,}000\) measured requests per replication.
+
+For each trace, the minimum full-strength rate is estimated by bisection:
+\[
+\mu_E^{\min}(\tau,\beta,\eta)
+=
+\inf\left\{
+\mu>0:\Pr(T>L)\leq\varepsilon
+\right\}.
+\]
+Reported uncertainty is the 95\% t interval across independent replications.
+
+\subsection{Linear co-design baseline}
+
+The baseline co-design study introduces a representative monotone relation
+between fast-path effort and average escalation probability over
+\(0.05\leq\tau\leq0.80\). Let
+\[
+x=\frac{\tau-0.05}{0.75},
+\qquad
+P_E(\tau)=0.30-0.25x.
+\]
+Thus \(P_E(0.05)=0.30\) and \(P_E(0.80)=0.05\). This curve is synthetic and is
+used only to expose the system-level tradeoff; it is not claimed to describe a
+particular device.
+
+The frontier uses 16 values of \(\tau\) from 0.05 to 0.80 and ten independent
+replications per point, each with \(60{,}000\) warm-up requests and
+\(250{,}000\) measured requests.
+
+\subsection{Sensitivity to the tail-violation target}
+
+The baseline value \(\varepsilon=10^{-3}\) coincides with the iid run-length
+scale \(P_E^3\) when \(P_E=0.1\), so a separate sensitivity study varies
+\[
+\varepsilon\in
+\{10^{-4},\,2\times10^{-4},\,5\times10^{-4},\,10^{-3},\,
+2\times10^{-3},\,5\times10^{-3},\,10^{-2}\}.
+\]
+At every target, the iid case and the severe persistent case
+\((\beta=1,\eta=0.98)\) are recomputed using the fixed-mean setup above. Ten
+independent replications are used for each case. The severe-to-iid ratio is
+reported without assuming in advance that it remains above any particular
+threshold.
+
+\subsection{Responsive degraded-state variant}
+
+The original severity model has
+\[
+p_D(\tau,\beta)
+=
+P_E(\tau)+\beta[1-P_E(\tau)],
+\]
+so at \(\beta=1\), \(p_D=1\) and degraded requests are completely insensitive
+to additional fast-path effort. To test whether the co-design conclusion
+depends on that assumption, we introduce a multiplicative variant
+\[
+p_D(\tau,k)=kP_E(\tau),
+\]
+using \(k=2\) and \(k=3\). These values remain below the probability cap over
+the full linear co-design range, so degraded requests stay responsive to
+\(\tau\). Mean preservation determines
+\[
+p_N(\tau,k)
+=
+\frac{P_E(\tau)-\pi_D p_D(\tau,k)}{\pi_N}.
+\]
+This variant changes both the responsiveness of degraded requests and the
+degraded-state local-stability boundary, so it is used as a robustness test of
+the baseline modeling assumption rather than as a severity-matched replacement
+for the \(\beta=1\) case. The persistence is fixed at \(\eta=0.95\), and
+the same \(\tau\) grid, replication count, and trace lengths as the linear
+co-design baseline are used.
+
+\subsection{Diminishing-returns fast-path tradeoff}
+
+To test whether the co-design result depends on the linear shape of
+\(P_E(\tau)\), we also use one endpoint-matched diminishing-returns curve.
+With
+\[
+x=\frac{\tau-0.05}{0.75},
+\]
+define
+\[
+P_E^{\mathrm{nl}}(\tau)
+=
+0.05
++
+0.25
+\frac{e^{-2x}-e^{-2}}{1-e^{-2}}.
+\]
+This curve has the same endpoints as the linear baseline but provides larger
+improvement early and diminishing returns at larger \(\tau\). The iid,
+moderate, strong, and severe-persistent burst settings use the same
+10-replication simulation budget as the linear co-design study.
+
+\subsection{High-persistence run-length check}
+
+The analytical model predicts that long degraded runs become increasingly
+important as \(\eta\) approaches one. For the severe fixed-mean case
+\((\beta=1)\), the degraded-state local-stability boundary is
+\(\lambda p_D=1\). We therefore sweep
+\[
+\eta\in\{0.90,0.93,0.95,0.97,0.98,0.99\}
+\]
+and compare the distance
+\[
+1-\mu_E^{\min}
+\]
+with the inverse mean degraded-run length
+\[
+\frac{1}{L_D}
+=
+\pi_N(1-\eta).
+\]
+This is treated as an exploratory finite-constraint scaling check rather than a
+new theorem.
+
+\paragraph{Additional arrival-variability check.} A supporting renewal-arrival robustness study is reported in Appendix~\ref{app:arrival-robustness}; it uses a fresh rerun of the three-replication setup and is not used for the headline co-design comparison.
+
+\section{Results}
+
+This section first establishes the fixed-mean provisioning penalty, then tests
+how robust that penalty is to the tail target and to alternative co-design
+assumptions. The final main-text result connects high persistence to degraded-run
+length; additional arrival-variability results are reported in Appendix~\ref{app:arrival-robustness}.
+
+\subsection{Result A: fixed-mean burstiness changes tail-safe provisioning}
+
+At the same average escalation probability \(P_E=0.10\), the required
+full-strength capability rises substantially as escalation demand becomes more
+concentrated.
+
+\begin{table}[htbp]
+\centering
+\caption{Tail-safe full-strength processing rate at fixed
+\(P_E=0.10\), \(L=5\), and \(\varepsilon=10^{-3}\). Brackets report 95\%
+t intervals across ten independent replications.}
+\label{tab:fixed-mean-results}
+\begin{tabularx}{\linewidth}{
+    >{\centering\arraybackslash}p{0.17\linewidth}
+    >{\centering\arraybackslash}p{0.17\linewidth}
+    >{\centering\arraybackslash}X
+    >{\centering\arraybackslash}p{0.18\linewidth}
+}
+\toprule
+\textbf{Burst severity} &
+\textbf{Persistence} &
+\textbf{Min. full-strength rate [95\% CI]} &
+\textbf{Relative to iid} \\
+\midrule
+0.00 & 0.00 & 0.441 [0.441, 0.441] & 1.00\(\times\) \\
+0.50 & 0.75 & 0.580 [0.573, 0.587] & 1.32\(\times\) \\
+0.75 & 0.90 & 0.784 [0.780, 0.787] & 1.78\(\times\) \\
+1.00 & 0.95 & 0.954 [0.951, 0.957] & 2.16\(\times\) \\
+1.00 & 0.98 & 0.983 [0.981, 0.985] & 2.23\(\times\) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Figure~\ref{fig:tail-safe-rate} shows the full trend. Persistence has no effect
+when \(\beta=0\), because the two environment states then have identical
+escalation probabilities. As severity increases, however, the required rate
+moves progressively toward the no-backlog boundary \(\mu_E=\lambda=1\).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\linewidth]{../figures/fig4_tail_safe_rate.png}
+  \caption{Minimum tail-safe full-strength rate versus burst persistence at
+  fixed average escalation probability. Error bars show 95\% t intervals
+  across ten independent replications.}
+  \label{fig:tail-safe-rate}
+\end{figure}
+
+The iid baseline deserves special care. Under regular arrivals, finite-latency
+violations change at discrete escalation-run thresholds, so the required iid
+rate is a step function of the tail target. This motivates the sensitivity
+study below rather than treating the single baseline ratio as universal.
+
+\subsection{Sensitivity to the tail-violation target}
+
+Figure~\ref{fig:epsilon-sensitivity} recomputes the iid and severe-persistent
+cases over \(\varepsilon\) from \(10^{-4}\) to \(10^{-2}\). The baseline
+\(\varepsilon=10^{-3}\) gives a severe-to-iid capability ratio of about
+\(2.2\times\). Across the full tested range,
+however, the ratio varies from approximately \(1.93\times\) to
+\(2.81\times\).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{../figures/fig5_epsilon_sensitivity.png}
+  \caption{Sensitivity to the tail-violation target. Left: required
+  full-strength capability for iid and severe persistent escalation. Right:
+  the corresponding severe-to-iid ratio. The iid curve has discrete steps
+  because regular arrivals produce run-length breakpoints.}
+  \label{fig:epsilon-sensitivity}
+\end{figure}
+
+The provisioning penalty is therefore robust in direction but not represented
+by one universal multiplicative factor. At the tightest tested target
+\(\varepsilon=10^{-4}\), the ratio falls slightly below \(2\times\); at looser
+targets it rises above the baseline value of about \(2.2\times\). The appropriate conclusion
+is that temporal concentration can create a large penalty whose exact magnitude
+depends on the tail target.
+
+\subsection{Co-design under the baseline severity model}
+
+Under the original severity model,
+\[
+p_D(\tau,\beta)
+=
+\beta+(1-\beta)P_E(\tau),
+\]
+so
+\[
+\frac{\partial p_D}{\partial\tau}
+=
+(1-\beta)P_E'(\tau).
+\]
+At \(\beta=1\), \(p_D=1\) for every \(\tau\). Thus, in this extreme model,
+additional fast-path effort cannot reduce escalation during degraded periods.
+The nearly flat severe-persistent frontier in
+Figure~\ref{fig:linear-codesign} is therefore partly a consequence of the model
+construction rather than an independent discovery.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\linewidth]{../figures/fig6_linear_codesign.png}
+  \caption{Co-design frontier for the representative linear
+  \(P_E(\tau)\) relation using ten replications per point. Under the original
+  severity model, the severe-persistent curve is nearly flat because
+  \(p_D=1\) at \(\beta=1\).}
+  \label{fig:linear-codesign}
+\end{figure}
+
+The 10-replication rerun also shows why a single ``best'' \(\tau\) should not be
+overinterpreted. The severe-persistent required rate varies only from about
+0.954 to 0.961 across the entire tested fast-path range, and neighboring points
+overlap within uncertainty. The defensible result is a broad flat region, not a
+precisely identified optimum.
+
+\subsection{Co-design with fast-path-responsive degraded requests}
+
+The multiplicative variant removes the \(\tau\)-independent degraded-state
+floor. With
+\[
+p_D(\tau,k)=kP_E(\tau),
+\]
+both \(k=2\) and \(k=3\) keep degraded requests responsive to additional
+fast-path effort across the tested range. Figure~\ref{fig:responsive-degradation}
+shows that the original severe-case flattening largely disappears.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\linewidth]{../figures/fig7_responsive_degradation.png}
+  \caption{Co-design under a multiplicative degraded-state model. For
+  \(k=2\) and \(k=3\), degraded requests remain responsive to fast-path
+  effort, and the required full-strength rate continues to decline as
+  \(\tau\) increases.}
+  \label{fig:responsive-degradation}
+\end{figure}
+
+All three tested curves continue to benefit from larger \(\tau\), and their
+lowest observed point occurs at the upper end of the tested range. This is an
+important negative result: the claim that burstiness necessarily makes
+additional fast-path processing ineffective does \emph{not} survive this
+alternative degradation model. The broader conclusion is therefore that
+burstiness changes full-strength provisioning robustly, while its effect on the
+best fast-path/full-strength balance depends on how degraded cases respond to
+fast-path effort.
+
+\subsection{Sensitivity to a nonlinear fast-path tradeoff}
+
+The linear \(P_E(\tau)\) curve also places several lowest observed points at the
+edge of the tested grid. To test whether that behavior depends on the assumed
+shape, we replace the linear curve with the endpoint-matched
+diminishing-returns relation defined in Section~5.
+
+Figure~\ref{fig:nonlinear-codesign} shows that the nonlinear tradeoff changes
+the shape of the co-design frontier. The iid case develops a clear interior low
+region near \(\tau\approx0.70\). The moderate and strong cases show broader,
+shallow low regions with overlapping neighboring confidence intervals. Under the
+baseline \(\beta=1\) severity model, the severe-persistent curve remains nearly
+flat, so its lowest observed point should not be interpreted as a meaningful
+optimum.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\linewidth]{../figures/fig8_nonlinear_codesign.png}
+  \caption{Co-design frontier under an endpoint-matched diminishing-returns
+  fast-path tradeoff. The nonlinear shape changes the location and width of
+  low-capability regions; the severe-persistent curve remains nearly flat under
+  the baseline \(\beta=1\) model. Error bars show 95\% t intervals across ten
+  replications.}
+  \label{fig:nonlinear-codesign}
+\end{figure}
+
+This experiment supports a narrower co-design conclusion: the exact operating
+point is not universal, and the shape of the protection tradeoff matters. Burst
+structure can shift broad low-capability regions, but the severe baseline case
+remains dominated by the \(p_D=1\) assumption.
+
+\subsection{High-persistence provisioning tracks degraded-run length}
+
+For the severe fixed-mean case, \(\beta=1\) gives \(p_D=1\), so the
+degraded-state local-stability boundary is \(\mu_E=1\). As persistence
+increases, the required finite-constraint rate approaches this boundary.
+
+Figure~\ref{fig:runlength-scaling} plots the remaining gap
+\[
+1-\mu_E^{\min}
+\]
+against the inverse mean degraded-run length \(1/L_D\). Over
+\(\eta=0.90\) to \(0.99\), a descriptive linear fit across the six tested
+points gives \(R^2\approx0.999\).
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.80\linewidth]{../figures/fig9_runlength_scaling.png}
+  \caption{Exploratory connection between persistence and finite provisioning
+  in the severe fixed-mean case. The distance from the degraded-state
+  local-stability boundary is approximately linear in \(1/L_D\) over the
+  tested high-persistence range.}
+  \label{fig:runlength-scaling}
+\end{figure}
+
+This suggests a simple interpretation: longer degraded runs force finite
+tail-latency provisioning progressively closer to the rate needed to keep up
+with degraded-state demand itself. Because this check uses one deadline and one
+tail target, we treat the observed scaling as a useful heuristic rather than a
+general law.
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Exploratory Architectural Extension: Conditional Concurrent Protection}
+\label{sec:conditional-execution}
+
+\subsection{From provisioning analysis to an execution decision}
+
+The previous sections treat the full-strength stage as strictly sequential:
+an operation enters that stage only after its fast path finishes and an
+escalation is confirmed. The analysis shows why burst-aware provisioning is
+necessary, but it raises a separate architectural question: \emph{can a
+system change when recovery work starts, rather than only how much recovery
+capacity it provisions?} This section presents a deliberately limited
+investigation of conditional concurrency. It is an exploratory extension,
+not part of the analytical queue-tail theorem of Section~4.
+
+The proposed execution option starts a full-strength operation while its
+corresponding fast-path operation is still running. If the fast path succeeds,
+any speculative full-strength work is canceled; if it fails, work already
+completed can be reused. We assume the two operations can be executed
+independently from information available at request arrival. This assumption
+fits only protection mechanisms that do not need the fast path's output to
+initialize the stronger path. Other progressive recovery mechanisms remain
+strictly sequential and fall outside this extension.
+
+The full-strength processor is shared. Confirmed recovery jobs have
+preemptive priority over speculative jobs, with first-come-first-served order
+within each class. Preemption, cancellation, and reuse of completed speculative
+work are assumed cost-free, but \emph{unnecessary processing already performed
+is counted}. These optimistic assumptions deliberately isolate the
+scheduling opportunity; they are not claims about implementation overheads.
+
+\subsection{A direct-overlap limit}
+\label{subsec:overlap-limit}
+
+Let $A_i$ and $B_i$ denote the arrival and fast-path completion times as in
+Section~\ref{sec:two-stage-architecture}. Define the fast-path sojourn time
+$F_i=B_i-A_i$, including any waiting in the fast-path queue. At arrival,
+let $Q_i^{(A)}$ be the confirmed full-strength workload already ahead of the
+request, measured in units of processing time, and let $S_E=1/\mu_E$ be the
+full-strength service time of one request.
+
+Ignoring future arrivals, intervening confirmed jobs, and existing speculative
+work, the completion time \emph{conditional on escalation} is
+\begin{align}
+T_i^{\mathrm{seq}} &= \max\{F_i,Q_i^{(A)}\}+S_E,\\
+T_i^{\mathrm{early}} &= \max\{F_i,Q_i^{(A)}+S_E\}.
+\end{align}
+The direct reduction available from ideal early processing is therefore
+\begin{equation}
+\boxed{
+\Delta T_i
+=\min\!\left\{S_E,\big(F_i-Q_i^{(A)}\big)^+\right\},
+\qquad x^+=\max\{x,0\}.}
+\label{eq:direct-overlap}
+\end{equation}
+Equation~\eqref{eq:direct-overlap} is a \emph{single-request,
+no-intervening-work comparison}, not a general delay bound for an interacting
+priority queue. It highlights two necessary ingredients for a direct benefit:
+the fast path must still be in progress, and confirmed recovery work must not
+occupy the full-strength processor throughout that interval. In the same
+simplified comparison, early execution can change a failed request from
+missing to meeting deadline $L$ only if
+\begin{equation}
+L-S_E<F_i\le L,\qquad Q_i^{(A)}\le L-S_E.
+\label{eq:rescue-window}
+\end{equation}
+Even when this condition fails for the current request, completing useful work
+early could reduce waiting for later requests. Thus
+Eq.~\eqref{eq:rescue-window} motivates a simple deadline-based heuristic, but
+does not define an optimal scheduling policy.
+
+\subsection{Two causal triggers and a sequential baseline}
+\label{subsec:policies}
+
+We compare three transparent policies using the same incoming trace and the
+same full-strength service capability. Neither conditional policy observes its
+own future escalation outcome or the hidden nominal/degraded state.
+\begin{enumerate}
+\item \textbf{Sequential baseline.} Start full-strength processing only when
+      the fast path reports failure; never execute speculative work.
+\item \textbf{Deadline-window.} At request arrival, estimate sequential
+      completion using the current confirmed workload. Launch early if the
+      estimated sequential completion is within one time unit of the deadline
+      ($T_i^{\rm seq}\ge L-1$) and the estimated direct overlap is positive.
+      This is a permissive \emph{deadline window}, not an exact prediction of a
+      preventable deadline miss.
+\item \textbf{Risk plus overlap.} Use the known two-state Markov parameters
+      and previously observed fast-path outcomes to predict escalation
+      probability $\hat p_i$. Launch early when $\hat p_i\ge0.20$ and the
+      estimated direct overlap is at least $0.10$ normalized time units.
+\end{enumerate}
+
+For the third rule, let $b_i$ be the controller's predicted probability of
+being in the degraded state before observing the current request's result.
+Then
+\begin{equation}
+\hat p_i=(1-b_i)p_N+b_i p_D.
+\label{eq:belief-prediction}
+\end{equation}
+The belief is updated from \emph{completed previous} fast-path outcomes by
+Bayes' rule and propagated through the same transition model used in
+Section~3.3. This is an idealized \emph{model-informed} policy: the pilot
+assumes that its Markov parameters are known, so it does not assess robustness
+to model mismatch. The thresholds are fixed pilot choices and are not trained
+or optimized individually for each trace.
+
+We report wasted speculative processing as the average service performed on
+requests whose fast path ultimately succeeds, divided by the service needed
+for one full-strength operation. This gives units of \emph{full-recovery-job
+equivalents per incoming request}, without introducing a power or energy
+model. A policy can issue a speculative launch without obtaining processor
+time, so launch frequency and wasted work are tracked separately.
+
+\subsection{A small latency-sensitivity pilot}
+\label{subsec:pilot}
+
+To isolate the value of available processing overlap, the pilot fixes mean
+escalation probability at $P_E=0.10$ while varying $\tau$; this sweep is
+\emph{not} the $P_E(\tau)$ co-design curve used in Section~5. Both independent
+escalations ($\beta=\eta=0$) and severe persistent bursts
+($\beta=1$, $\eta=0.98$, $\pi_D=0.05$) are considered. Request arrivals are
+Poisson with $\lambda=1$. Each configuration uses three paired synthetic
+traces of 80{,}000 requests, including 8{,}000 warm-up requests, with a common
+deadline $L=5$ and violation target $\varepsilon=10^{-3}$. For each policy,
+bisection estimates the minimum $\mu_E$ satisfying the empirical target.
+There are only 72{,}000 measured requests per trace (roughly 72 expected
+violations at the target), so the percentages should be regarded as an
+\emph{exploratory screening}, not precise estimates of general performance.
+
+\begin{table}[htbp]
+\centering
+\caption{Exploratory conditional-concurrency pilot with Poisson arrivals.
+Capacity reductions compare each selected policy against sequential execution
+on the same trace. Values are means over three paired traces; $P_E=0.10$,
+$L=5$, and $\varepsilon=10^{-3}$.}
+\label{tab:conditional-pilot}
+\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+\textbf{Pattern} & $\boldsymbol{\tau}$ &
+\textbf{Sequential $\mu_E$} &
+\textbf{Policy} & \textbf{Saving} \\
+\midrule
+Independent & 0.2 & 0.507 & Deadline-window & 0.00\% \\
+Independent & 0.4 & 0.534 & Deadline-window & 0.14\% \\
+Independent & 0.5 & 0.573 & Deadline-window & 1.96\% \\
+Severe bursts & 0.2 & 1.350 & Risk+overlap & 1.05\% \\
+Severe bursts & 0.4 & 1.367 & Risk+overlap & 2.02\% \\
+Severe bursts & 0.5 & 1.378 & Risk+overlap & 2.71\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.94\linewidth]{../figures/fig10_conditional_concurrency_pilot.png}
+\caption{Pilot sensitivity of required full-strength capacity to fast-path
+processing time $\tau$. The plot compares the two fixed heuristics with
+sequential execution under independent and severe-persistent escalations. The
+potential overlap grows with $\tau$, but only certain policies and traffic
+patterns realize a capacity benefit. Values are exploratory means of three
+paired traces, not confidence-certified estimates.}
+\label{fig:conditional-concurrency}
+\end{figure}
+
+Table~\ref{tab:conditional-pilot} and Figure~\ref{fig:conditional-concurrency}
+show small, conditional gains. Under severe bursts, the risk-plus-overlap
+policy reduces the estimated minimum capacity by approximately $1$--$3\%$
+over the tested range. At $\tau=0.5$, its average wasted work is about
+$0.0016$ full-recovery-job equivalents per request, compared with a mean of
+$0.10$ genuine full-strength jobs per request. The deadline-window rule
+produces little improvement for severe bursts, but provides an estimated
+$1.96\%$ reduction at $\tau=0.5$ for independent escalations, with about
+$0.0038$ wasted job equivalents per request. In the independent case,
+$\hat p_i=0.10$ never reaches the fixed $0.20$ risk threshold, so the
+risk-plus-overlap rule does not launch speculative work. These comparisons
+should not be taken as a ranking of optimized policies.
+
+A larger $\tau$ does not guarantee a better overall system. At $\tau=0.6$,
+fast-path queueing by itself approaches the entire tail-violation allowance
+in some Poisson traces, making the capacity search unstable; that operating
+point is intentionally excluded from the primary comparison. For the original
+regular-arrival baseline ($\tau=0.2$), there is even less opportunity to
+hide fast-path time behind recovery, and the earlier targeted test found no
+detectable capacity improvement with these simple triggers.
+
+\subsection{Interpretation: prediction is not opportunity}
+
+The pilot does not establish that conditional execution can eliminate the
+capacity penalty created by severe burstiness. Indeed, long degraded periods
+make failures more predictable while also occupying the full-strength server
+for extended intervals. A controller may predict escalation correctly and
+still have no processor time available for useful overlap. Conversely, when
+fast-path queueing creates time before the result becomes available, a modest
+amount of early recovery work can sometimes reduce a finite deadline miss.
+
+The scope of this observation is deliberately modest: the feasibility model
+assumes one full-strength server, deterministic recovery cost, exact known
+Markov parameters, independent start capability, and free preemption and
+cancellation. The pilot does not demonstrate hardware improvements, prove the
+heuristics optimal, or establish a universal monotonic relationship with
+$\tau$. Its architectural lesson is narrower: \emph{escalation predictability,
+actual processing opportunity, and deadline sensitivity are separate factors
+in deciding whether conditional concurrency is worthwhile.}
+
+\section{Discussion}
+
+\subsection{Provision from concentration, not only averages}
+
+A system designer who sizes the full-strength path from
+\(\lambda P_E\) alone sees only mean stability. That quantity is necessary, but
+it can be far below the capability required by a tail-latency constraint. In
+the fixed-mean study, the mean-stability floor is \(0.10\) for every burst
+setting, while the baseline finite-constraint requirement ranges from
+approximately \(0.44\) to \(0.98\).
+
+The \(\varepsilon\)-sensitivity study strengthens this conclusion while also
+showing why one multiplicative headline should not be treated as universal. The
+severe-to-iid capability ratio ranges from about \(1.93\times\) to
+\(2.81\times\) across the tested targets. The direction of the penalty is
+stable, but its exact magnitude depends on where the finite tail constraint
+falls relative to the discrete iid run-length thresholds.
+
+\subsection{The local-stability boundary organizes high-persistence behavior}
+
+The three regular-arrival thresholds answer different engineering questions:
+\begin{enumerate}
+\item Can the full-strength queue be stable on average? This requires
+\(\mu_E>\lambda P_E\).
+\item Can a long degraded interval drain on average? This requires
+\(\mu_E>\lambda p_D\).
+\item Can any full-strength queue form at all under regular arrivals? No, if
+\(\mu_E\geq\lambda\).
+\end{enumerate}
+
+The high-persistence simulation adds a simple finite-constraint interpretation.
+For the severe case, the degraded-state boundary is \(\mu_E=1\), and the
+distance \(1-\mu_E^{\min}\) is nearly proportional to \(1/L_D\) over the tested
+range. This does not establish a general scaling law, but it suggests that
+degraded-run length is a useful bridge between the temporal model and finite
+provisioning: as degraded runs lengthen, the required capability is pushed
+closer to the rate needed to keep up with degraded-state demand itself.
+
+\subsection{The co-design conclusion depends on the protection model}
+
+The original severity model intentionally represents an extreme degraded state.
+At \(\beta=1\), every degraded request escalates, so additional fast-path effort
+cannot help during degraded periods. The resulting flat severe-persistent
+frontier is therefore partly built into that construction.
+
+The multiplicative variant provides an important countercheck. When
+\(p_D=kP_E(\tau)\), degraded requests remain responsive to fast-path effort, and
+the flattening largely disappears for \(k=2\) and \(k=3\). This negative result
+narrows the claim: burstiness robustly changes the full-strength provisioning
+requirement, but it does not by itself imply that additional fast-path
+processing becomes ineffective.
+
+The shape of \(P_E(\tau)\) matters as well. Replacing the linear relation with a
+diminishing-returns curve produces interior low regions whose locations shift
+with burst severity and persistence. The appropriate co-design conclusion is
+therefore conditional rather than universal: burst structure can move the
+useful operating region, but a hardware-specific design must supply a measured
+or otherwise justified relationship between fast-path effort and escalation
+probability.
+
+\subsection{Why a scheduling change may offer only limited relief}
+
+The additional architecture pilot extends the interpretation of the
+provisioning results: stronger prediction under persistent degraded periods
+need not translate into substantially lower required recovery capacity.
+Existing queue backlog can prevent the full-strength path from making useful
+progress before a fast-path result appears. In this model, concurrency changes
+the timing of necessary work but does not eliminate that work, while incorrect
+speculation adds processing overhead. This observation is consistent with the
+broader literature on hedged execution~\cite{primorac2021hedge}, but the
+specific overlap bound in Eq.~\eqref{eq:direct-overlap} makes the limitation
+explicit for the two-stage protection abstraction.
+
+\subsection{Connecting the abstract model to real measurements}
+
+Although the present study is synthetic, its parameters correspond to
+quantities that could be estimated from a real system. The average escalation
+probability \(P_E\) is the fraction of operations that enter full-strength
+processing. If operation traces can be classified into nominal and degraded
+periods, \(p_N\) and \(p_D\) are the corresponding conditional escalation
+frequencies and \(\pi_D\) is the fraction of operations observed in the
+degraded state. Under the original severity parameterization,
+\[
+\beta
+=
+\frac{p_D-P_E}{1-P_E}.
+\]
+Likewise, if the mean degraded-run length \(L_D\) is measured, the retain-or-redraw
+model gives
+\[
+\eta
+=
+1-\frac{1}{\pi_N L_D}.
+\]
+
+These relationships do not imply that every real system follows a two-state
+Markov process. They show how the abstract parameters could be calibrated and,
+more importantly, what temporal statistics should be measured in addition to
+the average fallback rate.
+
+\section{Limitations}
+
+First, the core analytical results assume regular request arrivals. The
+arrival-variability study shows that stochastic arrivals preserve the
+qualitative protection-side burstiness penalty but invalidate the simple
+\(\mu_E\geq\lambda\) no-backlog guarantee and introduce fast-path queueing. A
+closed-form theory for the combined stochastic-arrival, fast-path, and
+full-strength system is outside the present scope.
+
+Second, the two-state environment is a modeling abstraction rather than a
+calibrated physical model. Real systems may have more states, continuous
+environmental variables, spatial structure, or history-dependent behavior. The
+degraded-state fraction is fixed at \(\pi_D=0.05\), and persistence is indexed
+by request number rather than wall-clock time. The responsive multiplicative
+variant tests one alternative relationship between degradation and fast-path
+effort, but it does not cover all possible mechanisms.
+
+Third, the fast-path tradeoff \(P_E(\tau)\) remains synthetic. Testing both a
+linear relation and an endpoint-matched diminishing-returns relation shows that
+the exact co-design frontier depends on its shape. A hardware-specific study
+should replace these curves with measured or otherwise validated data.
+
+Fourth, the full-strength path is modeled as a single server with deterministic
+service time. Real systems may have multiple channels, dies, decoders, links,
+or other parallel resources that can absorb bursts differently. Extending the
+model to multiple servers and variable full-strength service times is an
+important next step.
+
+Finally, this paper does not claim a new queueing theorem. The analytical
+backlog-tail result follows from established theory
+\cite{glynn1994logarithmic,miyazawa2012wiener}. The contribution is the
+progressive-protection formulation, the mean-preserving burst construction, the
+architecture-specific boundaries, and the controlled simulation study of how
+finite provisioning changes when the temporal assumptions are varied.
+
+The conditional-concurrency pilot has additional limitations. It assumes an
+independently executable full-strength path, perfectly reusable speculative
+progress, ideal preemption and cancellation, and exact knowledge of the
+synthetic Markov model. Its fixed heuristics are not optimized, and the pilot
+uses only three short paired replications per operating point. It provides
+initial evidence about overlap opportunities rather than statistically precise
+capacity gains or measured hardware behavior.
+
+\section{Conclusion}
+
+This paper studies progressive protection as a burst-sensitive provisioning
+problem. A mean-preserving two-state model separates temporal concentration
+from average escalation load, while three regular-arrival boundaries distinguish
+mean stability, degraded-state local stability, and the no-backlog region.
+Across tail-violation targets from \(10^{-4}\) to \(10^{-2}\), severe
+persistent burstiness requires about \(1.9\times\) to \(2.8\times\) the
+full-strength capability of iid escalation at the same average escalation
+probability. In the high-persistence severe case, the required rate also moves
+toward the degraded-state boundary in proportion to the inverse mean degraded
+run length over the tested range.
+
+The fast-path/full-strength co-design result is more conditional. The original
+extreme severity model makes degraded requests insensitive to fast-path effort,
+but that flattening disappears when degraded escalation probability remains
+multiplicatively responsive to the fast path. A diminishing-returns tradeoff changes the location and shape of low-capability
+operating regions, while the severe baseline frontier remains nearly flat.
+The main design lesson is therefore two-part: temporal concentration must be
+considered when provisioning full-strength capability, while the best balance
+between fast-path effort and full-strength processing depends on the physical
+relationship between protection effort and degraded-case difficulty.
+A small exploratory extension asks whether initiating full-strength protection
+before fast-path completion can reduce that provisioning burden. The initial
+answer is conditional: useful overlap can yield modest improvements, but
+prediction alone is not enough when the recovery path is already congested.
+These findings motivate architectural reasoning in addition to queue-tail
+characterization, without claiming an optimal speculative controller.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\newpage
+\appendix
+\section{Supporting Derivations}
+
+\subsection{Regular-arrival no-backlog boundary}
+
+Assume \(Q_{i} = 0\) and \(S_{E} \leq \Delta\). Since
+\(Y_{i} \in \{ 0,S_{E}\}\),
+
+\[Q_{i + 1} = \max\{ 0,Y_{i} - \Delta\} = 0.\]
+
+With \(Q_{0} = 0\), induction gives \(Q_{i} = 0\) for all \(i\). Because
+\(S_{E} = 1/\mu_{E}\) and \(\Delta = 1/\lambda\), the condition is
+equivalent to \(\mu_{E} \geq \lambda\).
+
+\subsection{Mean-preserving state contrast}
+
+Using
+
+\[p_{D} = P_{E} + \beta\left( 1 - P_{E} \right)\]
+
+and
+
+\[p_{N} = \frac{P_{E} - \pi_{D}p_{D}}{\pi_{N}},\]
+
+we obtain
+
+\[\pi_{N}p_{N} + \pi_{D}p_{D} = P_{E}.\]
+
+The state contrast is
+
+\[p_{D} - p_{N} = \frac{\beta\left( 1 - P_{E} \right)}{\pi_{N}}.\]
+
+Thus \(\beta\) changes the conditional separation while preserving the
+same long-run escalation probability.
+
+\subsection{Degraded-run length}
+
+The probability of leaving state \(D\) on the next request is
+
+\[\Pr(D \rightarrow N) = \pi_{N}(1 - \eta).\]
+
+The degraded run length is therefore geometric with mean
+
+\[L_{D} = \frac{1}{\pi_{N}(1 - \eta)}.\]
+
+\subsection{Service-demand covariance}
+
+Let \(H_{i}\) be the indicator of state \(D\). The retain-or-redraw
+chain gives
+
+\[\operatorname{Cov}\left( H_{i},H_{i + k} \right) = \pi_{N}\pi_{D}\eta^{k}.\]
+
+Conditional mean service demand is
+
+\[\mathbb{E}\left\lbrack Y_{i} \mid Z_{i} \right\rbrack = S_{E}\left\lbrack p_{N} + \left( p_{D} - p_{N} \right)H_{i} \right\rbrack.\]
+
+Conditional independence of escalation draws across requests given the
+state process yields
+
+\[\operatorname{Cov}\left( Y_{i},Y_{i + k} \right) = S_{E}^{2}\pi_{N}\pi_{D}\left( p_{D} - p_{N} \right)^{2}\eta^{k}.\]
+
+\subsection{Why the queue-tail result applies}
+
+The analytical tail result used in Section 4 requires a stable sequence of
+workload increments with finite exponential moments. Those conditions are
+satisfied in the regular-arrival model used here. The environment
+\(Z_i\in\{N,D\}\) is a finite-state Markov chain and is initialized in its
+stationary distribution. For \(0\leq\eta<1\), both states communicate with one
+another. In addition,
+
+\[
+Y_i\in\{0,S_E\},
+\qquad
+X_i=Y_i-\Delta,
+\]
+
+so the workload increments are bounded. Finally, global mean stability gives
+
+\[
+\mathbb{E}[X_i]
+=
+P_E S_E-\Delta
+<
+0.
+\]
+
+These properties place the model within the stationary dependent-input queue
+setting covered by the cited tail results~\cite{glynn1994logarithmic,miyazawa2012wiener}.
+The theorem is therefore used as an established analytical tool rather than
+derived here.
+
+\subsection{Explicit largest-eigenvalue formula for the two-state model}
+
+For completeness, the largest eigenvalue used in Section 4 can be written
+directly because \(M(\theta)\) is a \(2\times2\) matrix. Define
+
+\[
+A(\theta)
+=
+\pi_N g_N(\theta)+\pi_D g_D(\theta),
+\]
+
+\[
+B(\theta)
+=
+\pi_D g_N(\theta)+\pi_N g_D(\theta).
+\]
+
+The trace and determinant of \(M(\theta)\) are
+
+\[
+\operatorname{tr}M(\theta)
+=
+A(\theta)+\eta B(\theta),
+\]
+
+\[
+\det M(\theta)
+=
+\eta g_N(\theta)g_D(\theta).
+\]
+
+For any \(2\times2\) matrix, the eigenvalues are determined by its trace and
+determinant. The larger eigenvalue is therefore
+
+\[
+\Lambda(\theta)
+=
+\frac{
+\operatorname{tr}M(\theta)
++
+\sqrt{
+\left[\operatorname{tr}M(\theta)\right]^2
+-
+4\det M(\theta)
+}
+}{2}.
+\]
+
+Substituting the expressions above gives the explicit function used to solve
+
+\[
+\Lambda(\theta^\star)=1.
+\]
+
+The implementation of this formula agrees with direct numerical
+eigendecomposition to within \(3.7\times10^{-14}\) over the analytical audit
+grid.
+
+As an independent check, consider the iid case with
+
+\[
+P_E=0.1,
+\qquad
+S_E=2,
+\qquad
+\Delta=1.
+\]
+
+Then the two environment states are identical, so the matrix calculation reduces
+to
+
+\[
+g(\theta)
+=
+e^{-\theta}
+\left[(1-P_E)+P_Ee^{2\theta}\right].
+\]
+
+Solving \(g(\theta^\star)=1\) gives
+
+\[
+\theta^\star
+=
+\log\left(\frac{1-P_E}{P_E}\right)
+=
+\log 9
+\approx2.197224577,
+\]
+
+which the matrix implementation reproduces to machine precision.
+
+\subsection{Persistence sensitivity in the two-state model}
+
+For fixed average escalation probability, increasing \(\eta\) lengthens runs
+of the nominal and degraded states without changing their stationary fractions.
+For the parameter range used in this study, direct evaluation of the explicit
+largest-eigenvalue formula in Appendix A.6 shows that increasing persistence
+raises \(\Lambda(\theta)\) at fixed positive \(\theta\) whenever the two
+states have different escalation probabilities. The positive solution of
+\[
+\Lambda(\theta^\star)=1
+\]
+therefore moves downward as persistence increases. This calculation supports
+the persistence trend reported in Section 4.3 for the present two-state model.
+The paper does not claim a new general monotonicity theorem.
+
+\subsection{Severity sensitivity in the two-state model}
+
+At fixed \(P_E\), increasing \(\beta\) increases the difference between the
+nominal and degraded escalation probabilities while preserving their weighted
+average. Because each state-specific workload function \(g_z(\theta)\) is
+linear in \(p_z\), this creates a mean-preserving spread between the two
+environment states.
+
+For the parameter range used in this study, direct evaluation of the explicit
+largest-eigenvalue formula shows that increasing this state contrast raises
+\(\Lambda(\theta)\) at fixed positive \(\theta\), which in turn lowers the
+positive solution \(\theta^\star\) of
+\[
+\Lambda(\theta^\star)=1.
+\]
+This numerical evaluation supports the severity trend reported in the main text.
+The paper does not claim a general monotonicity theorem beyond the two-state
+construction and parameter range studied here.
+
+\section{Additional Arrival-Variability Robustness}
+\label{app:arrival-robustness}
+
+This supporting study reruns the three-replication renewal-arrival experiment, with 60,000 warm-up and 250,000 measured requests per replication, using the linear fast-path tradeoff and the same deadline \(L=5\) and violation target \(\varepsilon=10^{-3}\). It is included to show that arrival-side variability introduces an
+additional source of temporal concentration, but it is not used for direct
+quantitative comparison with the ten-replication co-design frontiers in the main
+text. The four renewal models have the same long-run mean \(\lambda=1\):
+regular interarrivals (CV \(=0\)), Erlang-4 (CV \(=0.5\)),
+exponential/Poisson arrivals (CV \(=1\)), and a Gamma renewal stress case with
+CV \(=2\). Under variable arrivals, the simulator uses the full fast-path
+recursion and the actual gaps between fast-path completions.
+
+\begin{table}[htbp]
+\centering
+\caption{Fresh three-replication arrival-variability study. Values are the minimum mean estimated full-strength rate over feasible tested fast-path settings for each condition; all models have mean \(\lambda=1\).}
+\label{tab:arrival-robustness}
+\begin{tabularx}{\linewidth}{
+    >{\raggedright\arraybackslash}X
+    >{\centering\arraybackslash}p{0.20\linewidth}
+    >{\centering\arraybackslash}p{0.14\linewidth}
+    >{\centering\arraybackslash}p{0.16\linewidth}
+    >{\centering\arraybackslash}p{0.20\linewidth}
+}
+\toprule
+\textbf{Arrival model} &
+\textbf{Interarrival CV} &
+\textbf{iid} &
+\textbf{Moderate} &
+\textbf{Severe persistent} \\
+\midrule
+Regular       & 0.0 & 0.381 & 0.595 & 0.950 \\
+Erlang-4      & 0.5 & 0.457 & 0.644 & 1.047 \\
+Poisson       & 1.0 & 0.656 & 0.775 & 1.299 \\
+Gamma stress  & 2.0 & 1.108 & 1.214 & 2.021 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Under variable arrivals, fast-path completions need not remain \(1/\lambda\)
+apart, so \(\mu_E\geq\lambda\) is no longer a general no-backlog guarantee.
+Arrival variability can also make the fast path itself violate the tail-latency
+constraint. In the fresh sweep, all tested \(\tau\) values yield feasible estimates under regular and Erlang-4 arrivals; the last feasible grid points for Poisson and CV \(=2\) stress arrivals are \(\tau=0.60\) and \(\tau=0.30\), respectively. Of 192 design points, 150 have finite estimates in all three replications and 42 have none within the implemented search bracket. No points have mixed feasibility in this run. Missing estimates are not a proof of infeasibility beyond the finite search and sampled traces. Figure~\ref{fig:arrival-robustness} shows the severe-burstiness frontiers. The qualitative arrival-variability penalty persists, although the numerical values differ from the earlier results.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.88\linewidth]{../figures/fig10_arrival_robustness.png}
+  \caption{Fresh arrival-model robustness results for severe protection burstiness. Points are mean estimated rates from three replications; unavailable estimates are omitted. The provisioning requirement reflects both arrival-side and escalation-side concentration.}
+  \label{fig:arrival-robustness}
+\end{figure}
+
+\end{document}

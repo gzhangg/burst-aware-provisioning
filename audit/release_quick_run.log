@@ -1,0 +1,32 @@
+1/8 validation
+PASS: mean preservation
+PASS: beta=0 iid state probabilities
+PASS: beta=1 p_D=1
+PASS: regular fast path exact
+PASS: no-backlog boundary (all escalations)
+PASS: stationary degraded fraction
+PASS: overall escalation frequency
+PASS: degraded run length
+PASS: N->D transition
+PASS: D->N transition
+PASS: service-demand covariance
+PASS: eta=0 near-independent escalations
+PASS: fixed-seed reproducibility
+PASS: iid theta*=log 9
+PASS: hand-worked backlog sequence
+PASS: hand-worked end-to-end deadline misses
+PASS: overloaded backlog grows
+PASS: beta=0 empirical iid
+PASS: responsive model mean preservation
+PASS: bisection on one request
+
+20 validation checks passed.
+2/8 fixed-mean grid
+3/8 epsilon sensitivity
+4/8 linear co-design
+5/8 responsive degradation
+6/8 nonlinear co-design
+7/8 high-persistence run-length
+8/8 supporting arrival variability
+Plotting figures
+Done. Outputs: local-test/quickcheck

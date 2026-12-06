@@ -1,0 +1,5 @@
+    case  analytical_theta  empirical_theta  relative_difference  positive_thresholds  minimum_observed_tail_probability
+     iid          2.197225         2.238614             0.018837                    3                           0.000139
+moderate          0.667839         0.641177             0.039922                   10                           0.000041
+  strong          0.159903         0.179119             0.120174                   45                           0.000009
+  severe          0.045845         0.050099             0.092779                  141                           0.000012

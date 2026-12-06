@@ -1,0 +1,9 @@
+            experiment metric  rows  max_abs_difference  max_relative_difference  exact_float_match
+       fixed_mean_grid   mean    35            0.011353                 0.024292              False
+   epsilon_sensitivity    iid     7            0.001523                 0.003441              False
+   epsilon_sensitivity severe     7            0.001806                 0.001832              False
+   epsilon_sensitivity  ratio     7            0.011501                 0.005181              False
+       linear_codesign   mean    64            0.011371                 0.027176              False
+responsive_degradation   mean    48            0.011780                 0.026688              False
+    nonlinear_codesign   mean    64            0.007743                 0.012198              False
+     runlength_scaling     mu     6            0.002911                 0.003108              False

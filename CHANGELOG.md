@@ -16,3 +16,5 @@
 - Bundled the recorded full/quick outputs separately and updated documentation to reconcile the historical audit.
 - Retained the exploratory pilot code and data; it was not independently rerun.
 - Preserved the original public paths and six reference CSVs.
+
+- Public packaging: renamed the pilot scripts and CSVs to descriptive research-oriented names; updated imports, output paths, and README commands. Numerical data and manuscript are unchanged.
